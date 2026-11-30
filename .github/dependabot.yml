@@ -4,6 +4,11 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    groups:
+      # init, analyze and upload-sarif must run the same version
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"
 
   # Dependabot reads only literal FROM lines, so the ROCm images CI pins
   # live in .github/rocm/*.Dockerfile and the workflows read them from there.
