@@ -167,6 +167,29 @@ static void read_memory_limits(hip_shared_region_t *region) {
 }
 
 /*
+ * True when the environment carries a limit read_memory_limits() would use:
+ * the global HIP_DEVICE_MEMORY_LIMIT or any HIP_DEVICE_MEMORY_LIMIT_<i> it
+ * reads per device. A pod may set only the global variable, or a per-device
+ * limit for a device other than 0, so the retry in hip_shrreg_init() cannot
+ * key on HIP_DEVICE_MEMORY_LIMIT_0 alone.
+ */
+static int any_memory_limit_env_present(void) {
+    char env_name[64];
+
+    if (safe_getenv(HIP_DEVICE_MEMORY_LIMIT_ENV) != NULL)
+        return 1;
+
+    for (int i = 0; i < HIP_MAX_DEVICES; i++) {
+        snprintf(env_name, sizeof(env_name),
+                 HIP_DEVICE_MEMORY_LIMIT_ENV_FMT, i);
+        if (safe_getenv(env_name) != NULL)
+            return 1;
+    }
+
+    return 0;
+}
+
+/*
  * Check if a process is still alive by reading /proc/<pid>/stat.
  * Returns 1 if alive, 0 if dead.
  */
@@ -428,13 +451,10 @@ int hip_shrreg_init(void) {
         hip_shrreg_lock() == 0) {
         /* safe_getenv reads /proc into one static buffer, and every
          * allocating thread gets here, so it runs only under the lock. */
-        if (g_needs_limit_retry) {
-            const char *env_val = safe_getenv("HIP_DEVICE_MEMORY_LIMIT_0");
-            if (env_val != NULL) {
-                LOG_INFO("hip_shrreg_init: retrying read_memory_limits (env now available: %s)", env_val);
-                read_memory_limits(g_shrreg);
-                __atomic_store_n(&g_needs_limit_retry, 0, __ATOMIC_RELEASE);
-            }
+        if (g_needs_limit_retry && any_memory_limit_env_present()) {
+            LOG_INFO("hip_shrreg_init: retrying read_memory_limits (limits now in the environment)");
+            read_memory_limits(g_shrreg);
+            __atomic_store_n(&g_needs_limit_retry, 0, __ATOMIC_RELEASE);
         }
         hip_shrreg_unlock();
     }
