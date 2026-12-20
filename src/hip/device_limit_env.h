@@ -27,49 +27,86 @@ static inline int device_limit_env_name(char *buf, size_t cap, const char *prefi
     return 0;
 }
 
-/* Search a null-separated environ buffer for NAME=VALUE; NULL when absent. */
-static inline const char *device_limit_env_lookup(const char *buf, size_t len,
-                                                  const char *name) {
-    size_t name_len = strlen(name);
-    const char *end = buf + len;
-    const char *p = buf;
+typedef int (*device_limit_env_cb)(const char *name, const char *value, void *ctx);
 
-    while (p < end) {
-        if (strncmp(p, name, name_len) == 0 && p[name_len] == '=')
-            return p + name_len + 1;
-        p += strlen(p) + 1;
+/*
+ * Match one environ entry, P up to the NUL at ENTRY_END, as PREFIX<dev>=VALUE
+ * with 0 <= dev < max_devices. On a match *NAME_LEN is the length of the
+ * PREFIX<dev> part and *VALUE points at the NUL-terminated value, and 1 is
+ * returned; 0 otherwise. The suffix parses as a strict non-negative base 10
+ * integer: an empty suffix ("_=") or a leading zero ("_00", "_01") is not a
+ * device index, so nothing here can be mistaken for device 0 or 1.
+ */
+static inline int device_limit_env_entry(const char *p, const char *entry_end,
+                                         int max_devices, size_t *name_len,
+                                         const char **value) {
+    for (const char *const *pp = device_limit_env_prefixes; *pp != NULL; pp++) {
+        size_t prefix_len = strlen(*pp);
+        const char *q;
+        size_t digits = 0;
+        int dev = 0;
+
+        if ((size_t)(entry_end - p) <= prefix_len || memcmp(p, *pp, prefix_len) != 0)
+            continue;
+
+        q = p + prefix_len;
+        if (*q < '0' || *q > '9')
+            continue;
+        if (*q == '0' && q + 1 < entry_end && q[1] >= '0' && q[1] <= '9')
+            continue;
+        /* Three digits are already past HIP_MAX_DEVICES, so this cannot overflow. */
+        while (q + digits < entry_end && digits < 3 &&
+               q[digits] >= '0' && q[digits] <= '9') {
+            dev = dev * 10 + (q[digits] - '0');
+            digits++;
+        }
+        if (q + digits >= entry_end || q[digits] != '=' || dev >= max_devices)
+            continue;
+        *name_len = prefix_len + digits;
+        *value = q + digits + 1;
+        return 1;
     }
-    return NULL;
+
+    return 0;
 }
 
 /*
  * Call CB for every per-device limit variable present in a null-separated
- * environ buffer, HIP family first and ascending device index within it. CB
- * returns 0 to keep scanning, non-zero to stop. max_devices bounds the
- * indexes, so HIP_DEVICE_MEMORY_LIMIT_70 is not read as device 7.
- * Returns the number of variables found.
+ * environ buffer, in buffer order. CB returns 0 to keep scanning, non-zero to
+ * stop. max_devices bounds the indexes, so HIP_DEVICE_MEMORY_LIMIT_70 is not
+ * read as device 7. One O(len) pass: every read is bounded by buf + len, and a
+ * trailing entry without a NUL terminator is skipped rather than handed out
+ * with a value that may run past the buffer. Returns the number of variables
+ * found.
  */
-typedef int (*device_limit_env_cb)(const char *name, const char *value, void *ctx);
-
 static inline int device_limit_env_scan(const char *buf, size_t len, int max_devices,
                                         device_limit_env_cb cb, void *ctx) {
-    char key[64];
+    const char *end;
+    const char *p;
     int found = 0;
 
     if (buf == NULL || len == 0 || max_devices <= 0)
         return 0;
 
-    for (const char *const *pp = device_limit_env_prefixes; *pp != NULL; pp++) {
-        for (int dev = 0; dev < max_devices; dev++) {
-            if (device_limit_env_name(key, sizeof(key), *pp, dev) != 0)
-                continue;
-            const char *val = device_limit_env_lookup(buf, len, key);
-            if (val == NULL)
-                continue;
+    end = buf + len;
+    p = buf;
+    while (p < end) {
+        const char *nul = memchr(p, '\0', (size_t)(end - p));
+        const char *value = NULL;
+        size_t name_len = 0;
+        char name[64];
+
+        if (nul == NULL)
+            break;  /* no terminator: no value to hand out */
+        if (device_limit_env_entry(p, nul, max_devices, &name_len, &value) &&
+            name_len < sizeof(name)) {
+            memcpy(name, p, name_len);
+            name[name_len] = '\0';
             found++;
-            if (cb != NULL && cb(key, val, ctx) != 0)
+            if (cb != NULL && cb(name, value, ctx) != 0)
                 return found;
         }
+        p = nul + 1;
     }
 
     return found;

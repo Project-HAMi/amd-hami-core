@@ -5,8 +5,9 @@
  * set just the global HIP_DEVICE_MEMORY_LIMIT, or just the limit of a device
  * other than 0.
  *
- * The retry is guarded by process-wide state, so each scenario needs its own
- * process and the parent re-executes itself once per scenario.
+ * The retry is guarded by process-wide state, so each scenario runs in its own
+ * forked child: the parent never touches the library, so every child starts
+ * from the same uninitialized state.
  *
  * Build and run:
  *   gcc -O2 -pthread -o test_limit_retry test_limit_retry.c \
@@ -14,7 +15,6 @@
  */
 
 #include <assert.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -70,18 +70,13 @@ static int run_scenario(const char *scenario) {
     return 0;
 }
 
-int main(int argc, char **argv) {
-    if (argc > 1)
-        return run_scenario(argv[1]);
-
+int main(void) {
     const char *scenarios[] = {"global", "device1"};
     for (size_t i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
         pid_t pid = fork();
         assert(pid >= 0);
-        if (pid == 0) {
-            execl(argv[0], argv[0], scenarios[i], (char *)NULL);
-            _exit(127);
-        }
+        if (pid == 0)
+            _exit(run_scenario(scenarios[i]));
         int status = 0;
         assert(waitpid(pid, &status, 0) == pid);
         assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
