@@ -55,7 +55,11 @@ static hip_shared_region_t *g_shrreg = NULL;
 /* Current process slot index (-1 = not registered) */
 static int g_proc_slot = -1;
 
-/* Initialization guard: 0=not started, 2=in progress, 1=ready. A plain
+/* Initialization guard: 0=not started, -pid=in progress, pid=ready. A forked
+ * child inherits the pid of its parent and so sees that it has to register
+ * itself; pthread_atfork cannot tell it, because under LD_AUDIT this library
+ * has its own libc and the application's fork() runs only the handlers of the
+ * application's libc. A plain
  * atomic flag, not pthread_once: la_objopen flags every object
  * BINDTO|BINDFROM, so this library's own first pthread_* call can re-enter
  * la_symbind64 during lazy PLT resolution while the dynamic linker holds
@@ -168,17 +172,43 @@ static void read_memory_limits(hip_shared_region_t *region) {
 
 /*
  * Check if a process is still alive by reading /proc/<pid>/stat.
- * Returns 1 if alive, 0 if dead.
+ * Returns 1 if alive, 0 if dead. A zombie is dead: its GPU memory is already
+ * free, and it stays until the parent reaps it, which may be never.
  */
 static int is_process_alive(pid_t pid) {
-    char path[32];
-    struct stat st;
+    char buf[512];
+    char *p;
+    ssize_t n;
+    int fd;
 
     if (pid <= 0)
         return 0;
+    if (pid == getpid())
+        return 1;
 
-    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
-    return (stat(path, &st) == 0) ? 1 : 0;
+    snprintf(buf, sizeof(buf), "/proc/%d/stat", pid);
+    fd = open(buf, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return errno != ENOENT;
+    n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0)
+        return 0;  /* exited since the open */
+    buf[n] = '\0';
+
+    /* "pid (comm) state ...", and comm itself may contain ')' */
+    p = strrchr(buf, ')');
+    if (p == NULL || p[1] == '\0' || (p[2] != 'Z' && p[2] != 'X'))
+        return 1;
+    /* If only the main thread exited, the state is Z too, but num_threads,
+     * 17 fields after the state, still counts the others. */
+    p += 2;
+    for (int i = 0; i < 17 && p != NULL; i++) {
+        p = strchr(p, ' ');
+        if (p != NULL)
+            p++;
+    }
+    return p != NULL && atoi(p) > 1;
 }
 
 /*
@@ -418,7 +448,6 @@ static void do_shrreg_init(void) {
 static void child_reinit(void) {
     LOG_INFO("child_reinit: pid %d, g_shrreg=%p, slot=%d",
              getpid(), (void *)g_shrreg, g_proc_slot);
-    g_shrreg_init_state = 0;
     g_proc_slot = -1;
     g_cleanup_done = 0;
 
@@ -430,25 +459,22 @@ static void child_reinit(void) {
     }
 }
 
-/* Register fork handler during library load */
-__attribute__((constructor))
-static void register_fork_handler(void) {
-    if (pthread_atfork(NULL, NULL, child_reinit) != 0) {
-        LOG_ERROR("Failed to register fork handler: memory limits may not work in child processes");
-    }
-}
-
 int hip_shrreg_init(void) {
-    /* compiler builtins, not libc calls, so nothing here goes through the
-     * PLT; release/acquire publishes g_shrreg to the waiting threads */
-    int expected = 0;
-    if (__atomic_compare_exchange_n(&g_shrreg_init_state, &expected, 2, 0,
-                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        do_shrreg_init();
-        __atomic_store_n(&g_shrreg_init_state, 1, __ATOMIC_RELEASE);
-    } else {
-        while (__atomic_load_n(&g_shrreg_init_state, __ATOMIC_ACQUIRE) == 2)
-            ;
+    /* release/acquire publishes g_shrreg to the waiting threads */
+    int pid = getpid();
+    int state = __atomic_load_n(&g_shrreg_init_state, __ATOMIC_ACQUIRE);
+    while (state != pid) {
+        if (state != -pid &&
+            __atomic_compare_exchange_n(&g_shrreg_init_state, &state, -pid, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (state > 0 && g_shrreg != NULL)
+                child_reinit();
+            else
+                do_shrreg_init();
+            __atomic_store_n(&g_shrreg_init_state, pid, __ATOMIC_RELEASE);
+            break;
+        }
+        state = __atomic_load_n(&g_shrreg_init_state, __ATOMIC_ACQUIRE);
     }
 
     /* If shared region was created but limits were all zero (env not available
@@ -616,8 +642,14 @@ void hip_release_device_memory(int dev, uint64_t size) {
     hip_shrreg_unlock();
 }
 
+/* A forked child that has not registered yet still has its parent's slot. */
+static int owns_slot(void) {
+    return g_shrreg != NULL && g_proc_slot >= 0 &&
+           g_shrreg->procs[g_proc_slot].pid == getpid();
+}
+
 int hip_add_device_memory_usage(int dev, uint64_t size, int type) {
-    if (g_shrreg == NULL || g_proc_slot < 0)
+    if (!owns_slot())
         return -1;
     if (dev < 0 || dev >= HIP_MAX_DEVICES)
         return -1;
@@ -651,7 +683,7 @@ int hip_add_device_memory_usage(int dev, uint64_t size, int type) {
 }
 
 void hip_rm_device_memory_usage(int dev, uint64_t size, int type) {
-    if (g_shrreg == NULL || g_proc_slot < 0)
+    if (!owns_slot())
         return;
     if (dev < 0 || dev >= HIP_MAX_DEVICES)
         return;
@@ -688,7 +720,7 @@ void hip_rm_device_memory_usage(int dev, uint64_t size, int type) {
 void hip_shrreg_cleanup(void) {
     struct timespec ts;
 
-    if (g_cleanup_done || g_shrreg == NULL || g_proc_slot < 0)
+    if (g_cleanup_done || !owns_slot())
         return;
 
     g_cleanup_done = 1;
