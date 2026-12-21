@@ -442,6 +442,16 @@ int hip_shrreg_init(void) {
     return (g_shrreg != NULL) ? 0 : -1;
 }
 
+/* A signal handler interrupts the wait even with SA_RESTART. The deadline is
+ * absolute, so waiting again does not extend it. */
+static int sem_timedwait_eintr(sem_t *sem, const struct timespec *deadline) {
+    int ret;
+    do {
+        ret = sem_timedwait(sem, deadline);
+    } while (ret != 0 && errno == EINTR);
+    return ret;
+}
+
 int hip_shrreg_lock(void) {
     struct timespec ts;
     int retries = 0;
@@ -453,7 +463,7 @@ int hip_shrreg_lock(void) {
         clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_sec += SEM_LOCK_TIMEOUT_SEC;
 
-        if (sem_timedwait(&g_shrreg->sem, &ts) == 0) {
+        if (sem_timedwait_eintr(&g_shrreg->sem, &ts) == 0) {
             __sync_synchronize();
             g_shrreg->owner_pid = (size_t)getpid();
             return 0;
@@ -656,7 +666,7 @@ void hip_shrreg_cleanup(void) {
     clock_gettime(CLOCK_REALTIME, &ts);
     ts.tv_sec += 3;
 
-    if (sem_timedwait(&g_shrreg->sem, &ts) == 0) {
+    if (sem_timedwait_eintr(&g_shrreg->sem, &ts) == 0) {
         clear_proc_slot_locked(g_shrreg, g_proc_slot);
         g_shrreg->owner_pid = 0;
         __sync_synchronize();
