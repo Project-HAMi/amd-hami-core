@@ -54,6 +54,9 @@ int main(void) {
     assert(hip_get_device_memory_usage(0) == 3 * CHUNK);
     hip_shrreg_unlock();
 
+    /* A size that wraps usage + size around does not fit either. */
+    assert(hip_reserve_device_memory(0, UINT64_MAX) == -1);
+
     for (int i = 0; i < n; i++)
         hip_release_device_memory(0, CHUNK);
     assert(hip_shrreg_lock() == 0);

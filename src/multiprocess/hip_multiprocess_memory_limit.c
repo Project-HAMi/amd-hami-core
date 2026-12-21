@@ -565,11 +565,12 @@ int hip_oom_check(int dev, uint64_t addon) {
     if (limit == 0)
         return 0;  /* No limit configured */
 
-    usage = hip_get_device_memory_usage(dev) + addon;
+    usage = hip_get_device_memory_usage(dev);
 
-    if (usage > limit) {
-        LOG_ERROR("Device %d OOM: usage %lu + alloc %lu = %lu > limit %lu",
-                  dev, usage - addon, addon, usage, limit);
+    /* usage + addon can wrap around for a huge request */
+    if (usage > limit || addon > limit - usage) {
+        LOG_ERROR("Device %d OOM: usage %lu + alloc %lu > limit %lu",
+                  dev, usage, addon, limit);
 
         /* Optionally kill dead processes to reclaim memory */
         const char *oom_killer = getenv(ACTIVE_OOM_KILLER_ENV);
@@ -583,8 +584,8 @@ int hip_oom_check(int dev, uint64_t addon) {
                 }
             }
             /* Re-check after cleanup */
-            usage = hip_get_device_memory_usage(dev) + addon;
-            if (usage <= limit) {
+            usage = hip_get_device_memory_usage(dev);
+            if (usage <= limit && addon <= limit - usage) {
                 LOG_INFO("OOM resolved after reclaiming dead processes");
                 return 0;
             }
