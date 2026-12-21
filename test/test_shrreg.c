@@ -1,7 +1,7 @@
 /*
  * Shared region recovery tests: a slot left by an earlier process with our
- * pid, and a lock whose owner died. The second takes one lock timeout
- * (SEM_LOCK_TIMEOUT_SEC).
+ * pid, a signal during the wait for the lock, and a lock whose owner died. The
+ * last takes one lock timeout (SEM_LOCK_TIMEOUT_SEC).
  *
  * Build and run:
  *   gcc -O2 -pthread -o test_shrreg test_shrreg.c \
@@ -11,6 +11,7 @@
 #include <assert.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +24,10 @@ static void *lock_unlock(void *arg) {
     assert(hip_shrreg_lock() == 0);
     hip_shrreg_unlock();
     return NULL;
+}
+
+static void on_signal(int sig) {
+    (void)sig;
 }
 
 int main(void) {
@@ -50,6 +55,19 @@ int main(void) {
     assert(hip_get_device_memory_usage(0) == 0);
     hip_shrreg_unlock();
 
+    /* A signal must not end the wait for the lock. */
+    struct sigaction sa = {.sa_handler = on_signal, .sa_flags = SA_RESTART};
+    assert(sigaction(SIGUSR1, &sa, NULL) == 0);
+    pthread_t waiter;
+    assert(hip_shrreg_lock() == 0);
+    pthread_create(&waiter, NULL, lock_unlock, NULL);
+    for (int i = 0; i < 20; i++) {
+        usleep(10000);
+        pthread_kill(waiter, SIGUSR1);
+    }
+    hip_shrreg_unlock();
+    pthread_join(waiter, NULL);
+
     /* The lock holder died without unlocking. Two waiters that both see it
      * dead must recover the semaphore once, not twice. */
     assert(sem_trywait(&r->sem) == 0);
@@ -65,6 +83,6 @@ int main(void) {
 
     munmap(r, sizeof(*r));
     unlink(cache);
-    printf("  PASS: shrreg (stale slot reset, dead owner recovered once)\n");
+    printf("  PASS: shrreg (stale slot reset, signal ignored, dead owner recovered once)\n");
     return 0;
 }
