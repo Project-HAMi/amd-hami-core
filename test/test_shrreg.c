@@ -1,6 +1,6 @@
 /*
  * Shared region recovery tests: a slot left by an earlier process with our
- * pid, slots of zombies, a signal during the wait for the lock, and a lock whose
+ * pid, a forked child, slots of zombies, a signal during the wait for the lock, and a lock whose
  * owner died. The last takes one lock timeout (SEM_LOCK_TIMEOUT_SEC).
  *
  * Build and run:
@@ -8,6 +8,7 @@
  *       ../src/multiprocess/hip_multiprocess_memory_limit.c && ./test_shrreg
  */
 
+#define _GNU_SOURCE
 #include <assert.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -86,6 +87,31 @@ int main(void) {
     assert(hip_get_device_memory_usage(0) == 0);
     hip_shrreg_unlock();
 
+    /* A forked child must leave its parent's slot alone, both when it exits
+     * without using the library and when it allocates. _Fork() runs no atfork
+     * handlers, like the application's fork() under LD_AUDIT. */
+    assert(hip_reserve_device_memory(0, 600ULL << 20) == 0);
+    for (int alloc = 0; alloc < 2; alloc++) {
+        int status = 0;
+        pid_t pid = _Fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            if (!alloc) {
+                hip_shrreg_cleanup();  /* what exit() runs */
+                _exit(0);
+            }
+            hip_release_device_memory(0, 100ULL << 20);
+            _exit(hip_shrreg_init() != 0 || hip_reserve_device_memory(0, 100ULL << 20) != 0 ||
+                  hip_reserve_device_memory(0, 600ULL << 20) != -1);
+        }
+        assert(waitpid(pid, &status, 0) == pid);
+        assert(status == 0);
+        assert(hip_shrreg_lock() == 0);
+        assert(hip_get_device_memory_usage(0) == 600ULL << 20);
+        hip_shrreg_unlock();
+    }
+    hip_release_device_memory(0, 600ULL << 20);
+
     /* A killed worker nobody reaped holds no memory any more, a process whose
      * main thread alone exited still does. */
     for (int keep_thread = 0; keep_thread < 2; keep_thread++) {
@@ -128,6 +154,6 @@ int main(void) {
 
     munmap(r, sizeof(*r));
     unlink(cache);
-    printf("  PASS: shrreg (stale slot reset, zombie not counted, signal ignored, dead owner recovered once)\n");
+    printf("  PASS: shrreg (stale slot reset, forked child separate, zombie not counted, signal ignored, dead owner recovered once)\n");
     return 0;
 }
