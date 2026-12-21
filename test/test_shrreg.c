@@ -1,7 +1,7 @@
 /*
  * Shared region recovery tests: a slot left by an earlier process with our
- * pid, a signal during the wait for the lock, and a lock whose owner died. The
- * last takes one lock timeout (SEM_LOCK_TIMEOUT_SEC).
+ * pid, slots of zombies, a signal during the wait for the lock, and a lock whose
+ * owner died. The last takes one lock timeout (SEM_LOCK_TIMEOUT_SEC).
  *
  * Build and run:
  *   gcc -O2 -pthread -o test_shrreg test_shrreg.c \
@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include "../src/multiprocess/hip_multiprocess_memory_limit.h"
 
@@ -24,6 +25,36 @@ static void *lock_unlock(void *arg) {
     assert(hip_shrreg_lock() == 0);
     hip_shrreg_unlock();
     return NULL;
+}
+
+static void *sleeper(void *arg) {
+    (void)arg;
+    pause();
+    return NULL;
+}
+
+/* Fork a child that becomes a zombie, or one whose main thread alone exits,
+ * and return its pid once /proc shows state Z. */
+static pid_t zombie(int keep_thread) {
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        pthread_t t;
+        if (!keep_thread)
+            _exit(0);
+        pthread_create(&t, NULL, sleeper, NULL);
+        pthread_exit(NULL);
+    }
+    char path[64], state = 0;
+    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    for (int i = 0; i < 500 && state != 'Z'; i++) {
+        usleep(10000);
+        FILE *f = fopen(path, "r");
+        assert(f != NULL && fscanf(f, "%*d (%*[^)]) %c", &state) == 1);
+        fclose(f);
+    }
+    assert(state == 'Z');
+    return pid;
 }
 
 static void on_signal(int sig) {
@@ -55,6 +86,20 @@ int main(void) {
     assert(hip_get_device_memory_usage(0) == 0);
     hip_shrreg_unlock();
 
+    /* A killed worker nobody reaped holds no memory any more, a process whose
+     * main thread alone exited still does. */
+    for (int keep_thread = 0; keep_thread < 2; keep_thread++) {
+        pid_t pid = zombie(keep_thread);
+        assert(hip_shrreg_lock() == 0);
+        r->procs[1].pid = pid;
+        r->procs[1].used[0].data_size = r->procs[1].used[0].total = 512ULL << 20;
+        assert(hip_get_device_memory_usage(0) == (keep_thread ? 512ULL << 20 : 0));
+        memset(&r->procs[1], 0, sizeof(r->procs[1]));
+        hip_shrreg_unlock();
+        kill(pid, SIGKILL);
+        assert(waitpid(pid, NULL, 0) == pid);
+    }
+
     /* A signal must not end the wait for the lock. */
     struct sigaction sa = {.sa_handler = on_signal, .sa_flags = SA_RESTART};
     assert(sigaction(SIGUSR1, &sa, NULL) == 0);
@@ -83,6 +128,6 @@ int main(void) {
 
     munmap(r, sizeof(*r));
     unlink(cache);
-    printf("  PASS: shrreg (stale slot reset, signal ignored, dead owner recovered once)\n");
+    printf("  PASS: shrreg (stale slot reset, zombie not counted, signal ignored, dead owner recovered once)\n");
     return 0;
 }
