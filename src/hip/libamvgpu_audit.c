@@ -213,7 +213,8 @@ static hipError_t finish_alloc_undo(hipError_t ret, int reserved, void **ptr,
                                     hipError_t (*undo)(void *)) {
     if (reserved != 0)
         return ret;  /* no limit on dev: nothing reserved or tracked */
-    if (ret != hipSuccess) {
+    if (ret != hipSuccess || *ptr == NULL) {
+        /* HIP answers a zero size with success and NULL */
         hip_release_device_memory(dev, size);
         return ret;
     }
@@ -287,8 +288,9 @@ static hipError_t wrap_hipMalloc(void **ptr, size_t size) {
     int reserved = reserve(dev, size, "hipMalloc");
     if (reserved < 0)
         return hipErrorOutOfMemory;
-    /* Oversubscribed GPUs serve hipMalloc from managed memory so the driver can spill to host RAM. */
-    if (oversubscribe_on(wrap_getenv("HIP_OVERSUBSCRIBE"))) {
+    /* Oversubscribed GPUs serve hipMalloc from managed memory so the driver can spill to host RAM.
+     * hipMallocManaged rejects a zero size, hipMalloc does not. */
+    if (size > 0 && oversubscribe_on(wrap_getenv("HIP_OVERSUBSCRIBE"))) {
         if (!real_hipMallocManaged && hip_path) {
             /* An application that never calls hipMallocManaged never binds it, so look it up in the runtime
              * (reopened by path, NOLOAD returns the base-namespace handle). The lookup runs through
@@ -385,6 +387,8 @@ static hipError_t wrap_hipMallocPitch(void **ptr, size_t *pitch,
     size_t estimated;
     if (__builtin_mul_overflow(width, height, &estimated))
         return hipErrorOutOfMemory;
+    if (estimated == 0)
+        return real_hipMallocPitch(ptr, pitch, width, height);  /* allocates nothing, pitch stays unset */
     int reserved = reserve(dev, estimated, "hipMallocPitch");
     if (reserved < 0)
         return hipErrorOutOfMemory;
@@ -553,6 +557,8 @@ static hipError_t wrap_hipMemAllocPitch(void **ptr, size_t *pitch, size_t width,
     size_t estimated;
     if (__builtin_mul_overflow(width, height, &estimated))
         return hipErrorOutOfMemory;
+    if (estimated == 0)
+        return real_hipMemAllocPitch(ptr, pitch, width, height, element_size);
     int reserved = reserve(dev, estimated, "hipMemAllocPitch");
     if (reserved < 0)
         return hipErrorOutOfMemory;

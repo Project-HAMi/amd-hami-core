@@ -31,6 +31,38 @@ static void test_mem_get_info(void) {
     assert(wrap_hipMemGetInfo(NULL, NULL) == hipSuccess);
 }
 
+/* HIP returns success and NULL for a zero size and leaves the pitch unset. */
+static hipError_t stub_malloc(void **ptr, size_t size) {
+    *ptr = size > 0 ? malloc(1) : NULL;
+    return hipSuccess;
+}
+
+static hipError_t stub_malloc_pitch(void **ptr, size_t *pitch, size_t width, size_t height) {
+    if (width * height > 0)
+        *pitch = 256;
+    return stub_malloc(ptr, width * height);
+}
+
+static hipError_t stub_free(void *ptr) {
+    free(ptr);
+    return hipSuccess;
+}
+
+static void test_zero_size(void) {
+    void *ptr = &ptr;
+    size_t pitch = 4096 * MB, free_mem = 0;
+    assert(wrap_hipMalloc(&ptr, 0) == hipSuccess && ptr == NULL);
+    ptr = &ptr;
+    assert(wrap_hipMallocPitch(&ptr, &pitch, 0, 4) == hipSuccess && ptr == NULL);
+
+    /* A real allocation is still accounted. */
+    assert(wrap_hipMalloc(&ptr, 600 * MB) == hipSuccess && ptr != NULL);
+    void *second = NULL;
+    assert(wrap_hipMalloc(&second, 600 * MB) == hipErrorOutOfMemory);
+    assert(wrap_hipFree(ptr) == hipSuccess);
+    assert(wrap_hipMemGetInfo(&free_mem, NULL) == hipSuccess && free_mem == 1024 * MB);
+}
+
 int main(void) {
     char cache[] = "/tmp/test_wrappers_XXXXXX";
     int fd = mkstemp(cache);
@@ -41,8 +73,12 @@ int main(void) {
     setenv("HIP_DEVICE_MEMORY_LIMIT_0", "1024m", 1);
     real_getenv = getenv;
     real_hipMemGetInfo = stub_mem_get_info;
+    real_hipMalloc = stub_malloc;
+    real_hipMallocPitch = stub_malloc_pitch;
+    real_hipFree = stub_free;
 
     test_mem_get_info();
+    test_zero_size();
 
     unlink(cache);
     printf("  PASS: wrappers\n");
