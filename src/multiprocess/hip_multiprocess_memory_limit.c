@@ -168,17 +168,43 @@ static void read_memory_limits(hip_shared_region_t *region) {
 
 /*
  * Check if a process is still alive by reading /proc/<pid>/stat.
- * Returns 1 if alive, 0 if dead.
+ * Returns 1 if alive, 0 if dead. A zombie is dead: its GPU memory is already
+ * free, and it stays until the parent reaps it, which may be never.
  */
 static int is_process_alive(pid_t pid) {
-    char path[32];
-    struct stat st;
+    char buf[512];
+    char *p;
+    ssize_t n;
+    int fd;
 
     if (pid <= 0)
         return 0;
+    if (pid == getpid())
+        return 1;
 
-    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
-    return (stat(path, &st) == 0) ? 1 : 0;
+    snprintf(buf, sizeof(buf), "/proc/%d/stat", pid);
+    fd = open(buf, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return errno != ENOENT;
+    n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0)
+        return 0;  /* exited since the open */
+    buf[n] = '\0';
+
+    /* "pid (comm) state ...", and comm itself may contain ')' */
+    p = strrchr(buf, ')');
+    if (p == NULL || p[1] == '\0' || (p[2] != 'Z' && p[2] != 'X'))
+        return 1;
+    /* If only the main thread exited, the state is Z too, but num_threads,
+     * 17 fields after the state, still counts the others. */
+    p += 2;
+    for (int i = 0; i < 17 && p != NULL; i++) {
+        p = strchr(p, ' ');
+        if (p != NULL)
+            p++;
+    }
+    return p != NULL && atoi(p) > 1;
 }
 
 /*
