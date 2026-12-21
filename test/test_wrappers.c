@@ -10,6 +10,7 @@
 #include "../src/hip/libamvgpu_audit.c"
 
 #include <assert.h>
+#include <sys/wait.h>
 
 #define MB (1ULL << 20)
 
@@ -63,6 +64,20 @@ static void test_zero_size(void) {
     assert(wrap_hipMemGetInfo(&free_mem, NULL) == hipSuccess && free_mem == 1024 * MB);
 }
 
+/* A worker that sees only GPU 1 is held to the limit of GPU 1. */
+static void test_visible_devices(void) {
+    int status = 0;
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        size_t total_mem = 0;
+        setenv("HIP_VISIBLE_DEVICES", "1", 1);
+        _exit(wrap_hipMemGetInfo(NULL, &total_mem) != hipSuccess || total_mem != 2048 * MB);
+    }
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(status == 0);
+}
+
 int main(void) {
     char cache[] = "/tmp/test_wrappers_XXXXXX";
     int fd = mkstemp(cache);
@@ -71,12 +86,16 @@ int main(void) {
     unlink(cache);
     setenv("HIP_DEVICE_MEMORY_SHARED_CACHE", cache, 1);
     setenv("HIP_DEVICE_MEMORY_LIMIT_0", "1024m", 1);
+    setenv("HIP_DEVICE_MEMORY_LIMIT_1", "2048m", 1);
+    unsetenv("HIP_VISIBLE_DEVICES");
+    unsetenv("CUDA_VISIBLE_DEVICES");
     real_getenv = getenv;
     real_hipMemGetInfo = stub_mem_get_info;
     real_hipMalloc = stub_malloc;
     real_hipMallocPitch = stub_malloc_pitch;
     real_hipFree = stub_free;
 
+    test_visible_devices();
     test_mem_get_info();
     test_zero_size();
 
