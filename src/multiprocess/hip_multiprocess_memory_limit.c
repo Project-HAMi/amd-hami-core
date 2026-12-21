@@ -169,88 +169,63 @@ static void read_memory_limits(hip_shared_region_t *region) {
     }
 }
 
-/*
- * True when a null-separated environ buffer carries a limit that
- * read_memory_limits() would use: the global HIP_DEVICE_MEMORY_LIMIT=<value>
- * or a per-device HIP_DEVICE_MEMORY_LIMIT_<i>= with 0 <= i < HIP_MAX_DEVICES.
- * One bounds-checked pass over the buffer, so the cost does not grow with the
- * number of variables or with the size of the pod's environment.
- */
-static int limit_env_in_buffer(const char *buf, size_t len) {
-    static const char global_prefix[] = HIP_DEVICE_MEMORY_LIMIT_ENV "=";
-    static const char device_prefix[] = HIP_DEVICE_MEMORY_LIMIT_ENV "_";
-    size_t global_len = sizeof(global_prefix) - 1;
-    size_t device_len = sizeof(device_prefix) - 1;
-    const char *end = buf + len;
-    const char *p = buf;
-
-    while (p < end) {
-        const char *nul = memchr(p, '\0', (size_t)(end - p));
-        const char *entry_end;
-        int dev = 0;
-        int digits = 0;
-
-        if (nul == NULL)
-            break;  /* trailing entry without a NUL: cannot be a variable */
-        entry_end = nul;
-        if ((size_t)(entry_end - p) > global_len &&
-            memcmp(p, global_prefix, global_len) == 0)
+static int region_has_any_limit(const hip_shared_region_t *region) {
+    for (int i = 0; i < HIP_MAX_DEVICES; i++) {
+        if (region->limit[i] > 0)
             return 1;
-        if ((size_t)(entry_end - p) > device_len &&
-            memcmp(p, device_prefix, device_len) == 0) {
-            const char *q = p + device_len;
-
-            /* Strict device index, so a name read_memory_limits() would not
-             * read either ("_01", "_=") cannot consume the one retry. */
-            if (!(*q == '0' && q + 1 < entry_end && q[1] >= '0' && q[1] <= '9')) {
-                /* Three digits are already past HIP_MAX_DEVICES. */
-                while (q + digits < entry_end && digits < 3 &&
-                       q[digits] >= '0' && q[digits] <= '9') {
-                    dev = dev * 10 + (q[digits] - '0');
-                    digits++;
-                }
-                if (digits > 0 && q + digits < entry_end && q[digits] == '=' &&
-                    dev < HIP_MAX_DEVICES)
-                    return 1;
-            }
-        }
-        p = nul + 1;
     }
-
     return 0;
 }
 
 /*
- * True when the environment carries a limit read_memory_limits() would use:
- * the global HIP_DEVICE_MEMORY_LIMIT or any HIP_DEVICE_MEMORY_LIMIT_<i> it
- * reads per device. A pod may set only the global variable, or a per-device
- * limit for a device other than 0, so the retry in hip_shrreg_init() cannot
- * key on HIP_DEVICE_MEMORY_LIMIT_0 alone.
- *
- * Called with the inter-process lock held, so it must not be a syscall per
- * variable: getenv() answers the usual case from memory, and /proc (which can
- * hold tens of kilobytes of pod environment) is read at most once per path.
+ * True when an environ entry sets HIP_DEVICE_MEMORY_LIMIT or a valid
+ * HIP_DEVICE_MEMORY_LIMIT_<i> (0 <= i < HIP_MAX_DEVICES) to a positive limit.
+ */
+static int is_limit_env_entry(const char *entry) {
+    const size_t prefix_len = sizeof(HIP_DEVICE_MEMORY_LIMIT_ENV) - 1;
+    if (strncmp(entry, HIP_DEVICE_MEMORY_LIMIT_ENV, prefix_len) != 0)
+        return 0;
+    const char *p = entry + prefix_len;
+    if (*p == '=')
+        return parse_memory_size(p + 1) > 0;
+    if (*p != '_')
+        return 0;
+    p++;
+    if (*p < '0' || *p > '9' || (*p == '0' && p[1] >= '0' && p[1] <= '9'))
+        return 0;
+    int dev = 0;
+    while (*p >= '0' && *p <= '9') {
+        dev = dev * 10 + (*p - '0');
+        if (dev >= HIP_MAX_DEVICES)
+            return 0;
+        p++;
+    }
+    return *p == '=' && parse_memory_size(p + 1) > 0;
+}
+
+/*
+ * True when the environment carries a positive limit read_memory_limits()
+ * would apply: walks environ once (avoiding 64 getenv() scans per allocation)
+ * and falls back to /proc/self/environ and /proc/1/environ.
  */
 static int any_memory_limit_env_present(void) {
     static const char *const proc_paths[] = {"/proc/self/environ", "/proc/1/environ", NULL};
-    char env_name[64];
 
-    if (getenv(HIP_DEVICE_MEMORY_LIMIT_ENV) != NULL)
-        return 1;
-
-    for (int i = 0; i < HIP_MAX_DEVICES; i++) {
-        snprintf(env_name, sizeof(env_name),
-                 HIP_DEVICE_MEMORY_LIMIT_ENV_FMT, i);
-        if (getenv(env_name) != NULL)
-            return 1;
+    if (environ != NULL) {
+        for (char **ep = environ; *ep != NULL; ep++) {
+            if (is_limit_env_entry(*ep))
+                return 1;
+        }
     }
-
     for (const char *const *pp = proc_paths; *pp; pp++) {
         ssize_t n = read_proc_file(*pp, &proc_env_buf, &proc_env_cap);
-        if (n > 0 && limit_env_in_buffer(proc_env_buf, (size_t)n))
-            return 1;
+        if (n <= 0)
+            continue;
+        for (const char *p = proc_env_buf, *end = proc_env_buf + n; p < end; p += strlen(p) + 1) {
+            if (is_limit_env_entry(p))
+                return 1;
+        }
     }
-
     return 0;
 }
 
@@ -514,12 +489,19 @@ int hip_shrreg_init(void) {
      * environment should be available. */
     if (g_shrreg != NULL && __atomic_load_n(&g_needs_limit_retry, __ATOMIC_ACQUIRE) &&
         hip_shrreg_lock() == 0) {
-        /* getenv() and the shared /proc read buffer make this cheap, but every
-         * allocating thread gets here, so it still runs only under the lock. */
-        if (g_needs_limit_retry && any_memory_limit_env_present()) {
-            LOG_INFO("hip_shrreg_init: retrying read_memory_limits (limits now in the environment)");
-            read_memory_limits(g_shrreg);
-            __atomic_store_n(&g_needs_limit_retry, 0, __ATOMIC_RELEASE);
+        /* Single-pass environ scan plus the shared /proc read buffer; runs
+         * only under the lock because every allocating thread can reach here. */
+        if (__atomic_load_n(&g_needs_limit_retry, __ATOMIC_ACQUIRE)) {
+            if (region_has_any_limit(g_shrreg)) {
+                /* Another process already installed limits in the shared region;
+                 * do not clobber them with a partial view from this process. */
+                __atomic_store_n(&g_needs_limit_retry, 0, __ATOMIC_RELEASE);
+            } else if (any_memory_limit_env_present()) {
+                LOG_INFO("hip_shrreg_init: retrying read_memory_limits (limits now in the environment)");
+                read_memory_limits(g_shrreg);
+                if (region_has_any_limit(g_shrreg))
+                    __atomic_store_n(&g_needs_limit_retry, 0, __ATOMIC_RELEASE);
+            }
         }
         hip_shrreg_unlock();
     }

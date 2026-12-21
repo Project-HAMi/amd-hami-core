@@ -57,13 +57,29 @@ static int run_scenario(const char *scenario) {
         assert(hip_get_device_memory_limit(0) == 1ULL << 30);
         assert(hip_get_device_memory_limit(1) == 1ULL << 30);
         assert(hip_get_device_memory_limit(HIP_MAX_DEVICES - 1) == 1ULL << 30);
-    } else {
+    } else if (strcmp(scenario, "device1") == 0) {
         /* Only device 1 has a limit; device 0 stays unlimited. */
-        assert(strcmp(scenario, "device1") == 0);
         setenv("HIP_DEVICE_MEMORY_LIMIT_1", "2g", 1);
         assert(hip_shrreg_init() == 0);
         assert(hip_get_device_memory_limit(1) == 2ULL << 30);
         assert(hip_get_device_memory_limit(0) == 0);
+    } else if (strcmp(scenario, "empty_global") == 0) {
+        /* An empty global value must keep the retry armed until a real limit appears. */
+        setenv("HIP_DEVICE_MEMORY_LIMIT", "", 1);
+        assert(hip_shrreg_init() == 0);
+        assert(hip_get_device_memory_limit(0) == 0);
+        setenv("HIP_DEVICE_MEMORY_LIMIT", "1g", 1);
+        assert(hip_shrreg_init() == 0);
+        assert(hip_get_device_memory_limit(0) == 1ULL << 30);
+    } else {
+        /* An invalid placeholder must leave retry armed until a valid limit appears. */
+        assert(strcmp(scenario, "invalid_then_valid") == 0);
+        setenv("HIP_DEVICE_MEMORY_LIMIT_2", "bogus", 1);
+        assert(hip_shrreg_init() == 0);
+        assert(hip_get_device_memory_limit(2) == 0);
+        setenv("HIP_DEVICE_MEMORY_LIMIT_2", "3g", 1);
+        assert(hip_shrreg_init() == 0);
+        assert(hip_get_device_memory_limit(2) == 3ULL << 30);
     }
 
     unlink(cache);
@@ -71,7 +87,7 @@ static int run_scenario(const char *scenario) {
 }
 
 int main(void) {
-    const char *scenarios[] = {"global", "device1"};
+    const char *scenarios[] = {"global", "device1", "empty_global", "invalid_then_valid"};
     for (size_t i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
         pid_t pid = fork();
         assert(pid >= 0);

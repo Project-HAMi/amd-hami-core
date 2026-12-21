@@ -54,7 +54,6 @@
 #include "../include/hip_log_utils.h"
 #include "../multiprocess/hip_multiprocess_memory_limit.h"
 #include "alloc_tracker.h"
-#include "device_limit_env.h"
 #include "env_policy.h"
 #include "oversubscribe.h"
 #include "queue_priority.h"
@@ -683,14 +682,13 @@ static hipError_t wrap_hipGetDeviceProperties(void *props, int device) {
  *     own PLT entry, not this namespace's environment.
  * ==================================================================== */
 
-/* Per-device limits (HIP_DEVICE_MEMORY_LIMIT_<i> and the CUDA spelling) are
- * not listed here: there is one per device up to HIP_MAX_DEVICES and
- * read_memory_limits() reads all of them, so restore_container_env() scans
- * for every index instead of naming a couple of them. */
 static const char *internal_restore_vars[] = {
     "HIP_DEVICE_MEMORY_LIMIT",
+    "HIP_DEVICE_MEMORY_LIMIT_0",
+    "HIP_DEVICE_MEMORY_LIMIT_1",
     "HIP_DEVICE_MEMORY_SHARED_CACHE",
     "CUDA_DEVICE_MEMORY_LIMIT",
+    "CUDA_DEVICE_MEMORY_LIMIT_0",
     "LIBHIP_LOG_LEVEL",
     "ACTIVE_OOM_KILLER",
     NULL
@@ -749,23 +747,6 @@ static const char *audit_search_proc_environ(const char *buf, size_t len,
 }
 
 /*
- * Restore one per-device limit found in the pod environment, through
- * setenv() because this library's own code reads these with getenv().
- * Callback for device_limit_env_scan(); always keeps scanning.
- */
-static int restore_device_limit_env(const char *name, const char *value, void *ctx) {
-    int *restored = (int *)ctx;
-
-    if (getenv(name) != NULL)
-        return 0;  /* already present */
-    if (setenv(name, value, 0) != 0)
-        return 0;
-    LOG_INFO("restore_container_env: %s restored from /proc/1/environ", name);
-    (*restored)++;
-    return 0;
-}
-
-/*
  * Restore internal_restore_vars missing from THIS process's own
  * environment, via /proc/1/environ. Only correct for vars consumed by
  * this library's own code; see the block comment above.
@@ -786,13 +767,6 @@ static void restore_container_env(void) {
             restored++;
         }
     }
-
-    /* A multi-GPU pod sets a limit for every device it binds (TP=4 or TP=8
-     * vLLM/SGLang), so restore HIP_DEVICE_MEMORY_LIMIT_2.._(N-1) and the
-     * CUDA spelling too, not just the indexes the static list names. */
-    device_limit_env_scan(proc1_environ_buf, proc1_environ_len, HIP_MAX_DEVICES,
-                          restore_device_limit_env, &restored);
-
     if (restored > 0)
         LOG_INFO("restore_container_env: restored %d env vars (pid %d)", restored, getpid());
 }
