@@ -328,11 +328,12 @@ static hipError_t wrap_hipMemGetInfo(size_t *free_mem, size_t *total_mem) {
             uint64_t left = (usage < limit) ? limit - usage : 0;
             /* Never report more than the GPU really has free: other pods,
              * and memory this library does not account, use it too. */
-            if (left < *free_mem)
+            if (free_mem != NULL && left < *free_mem)
                 *free_mem = (size_t)left;
-            *total_mem = (size_t)limit;
-            LOG_DEBUG("hipMemGetInfo: free=%zu total=%zu (virtualized, dev=%d)",
-                      *free_mem, *total_mem, current_device);
+            if (total_mem != NULL)
+                *total_mem = (size_t)limit;
+            LOG_DEBUG("hipMemGetInfo: left=%lu limit=%lu (virtualized, dev=%d)",
+                      left, limit, current_device);
         }
     }
 
@@ -858,6 +859,7 @@ static int hip_cookie = -1;
 __attribute__((visibility("default")))
 unsigned int la_objopen(struct link_map *map, Lmid_t lmid,
                         uintptr_t *cookie) {
+    (void)lmid;
     static int counter = 0;
     int id = counter++;
     *cookie = (uintptr_t)id;
@@ -899,6 +901,9 @@ uintptr_t la_symbind32(Elf32_Sym *sym, unsigned int ndx,
                         unsigned int *flags, const char *symname)
 #endif
 {
+    (void)ndx;
+    (void)defcook;
+    (void)flags;
     if (!symname)
         return sym->st_value;
 
