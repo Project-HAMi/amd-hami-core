@@ -289,6 +289,36 @@ static void clear_proc_slot_locked(hip_shared_region_t *region, int slot) {
 static int g_needs_limit_retry = 0;
 
 /*
+ * Open the shared region file so that every user in the container can.
+ * O_CREAT on an existing file of another user in a sticky /tmp fails under
+ * fs.protected_regular, even for root, so it is only used to create the file.
+ * The mode is set after the open because the umask would drop write access.
+ */
+static int open_shared_cache(const char *path) {
+    int fd = -1;
+
+    for (int i = 0; i < 100; i++) {
+        fd = open(path, O_RDWR);
+        if (fd >= 0)
+            break;
+        if (errno == ENOENT) {
+            fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0666);
+            if (fd >= 0) {
+                if (fchmod(fd, 0666) < 0)
+                    LOG_WARN("Failed to share '%s' with other users: %s", path, strerror(errno));
+                break;
+            }
+            if (errno == EEXIST)
+                continue;
+        }
+        if (errno != EACCES)
+            break;
+        usleep(1000);  /* the creator may not have reached fchmod yet */
+    }
+    return fd;
+}
+
+/*
  * Initialize shared memory region from cache file.
  */
 static void do_shrreg_init(void) {
@@ -305,7 +335,7 @@ static void do_shrreg_init(void) {
 
     LOG_INFO("Shared cache: %s", cache_path);
 
-    fd = open(cache_path, O_CREAT | O_RDWR, 0666);
+    fd = open_shared_cache(cache_path);
     if (fd < 0) {
         LOG_ERROR("Failed to open shared cache '%s': %s",
                   cache_path, strerror(errno));
