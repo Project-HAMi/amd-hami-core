@@ -237,6 +237,38 @@ static hipError_t finish_alloc(hipError_t ret, int reserved, void **ptr,
     return finish_alloc_undo(ret, reserved, ptr, size, dev, what, real_hipFree);
 }
 
+static char *wrap_getenv(const char *name);
+
+/*
+ * The index of HIP device dev in the limits and the shared region. A worker
+ * started with HIP_VISIBLE_DEVICES=1 sees that GPU as device 0. HIP reads the
+ * list once, falling back to CUDA_VISIBLE_DEVICES when it is empty, so a later
+ * setenv() must not change the answer here either.
+ */
+static int container_device(int dev) {
+    static char visible[256];  /* 64 indexes need 182 characters */
+    static int ready = 0;
+
+    if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) {
+        if (!real_getenv) {
+            /* Nothing bound getenv yet; the lookup runs through la_symbind64, which records it. */
+            void *h = dlmopen(LM_ID_BASE, "libc.so.6", RTLD_NOW | RTLD_NOLOAD);
+            if (h)
+                (void)dlsym(h, "getenv");
+        }
+        const char *val = wrap_getenv("HIP_VISIBLE_DEVICES");
+        if (val == NULL || *val == '\0')
+            val = wrap_getenv("CUDA_VISIBLE_DEVICES");
+        tracker_lock();
+        if (!ready) {
+            snprintf(visible, sizeof(visible), "%s", val ? val : "");
+            __atomic_store_n(&ready, 1, __ATOMIC_RELEASE);
+        }
+        tracker_unlock();
+    }
+    return visible_device(visible, dev, HIP_MAX_DEVICES);
+}
+
 /* Reserve size on the current device, logging a rejection. */
 static int reserve(int dev, size_t size, const char *what) {
     ensure_shrreg_init();
@@ -280,11 +312,10 @@ static hipError_t sync_free(void *ptr, hipStream_t stream) {
 
 /* hipMemAttachGlobal, the flag a plain hipMallocManaged call uses. */
 #define HIP_MEM_ATTACH_GLOBAL 0x01
-static char *wrap_getenv(const char *name);
 
 static hipError_t wrap_hipMalloc(void **ptr, size_t size) {
     if (!real_hipMalloc) return hipErrorNotInitialized;
-    int dev = current_device;
+    int dev = container_device(current_device);
     int reserved = reserve(dev, size, "hipMalloc");
     if (reserved < 0)
         return hipErrorOutOfMemory;
@@ -320,11 +351,12 @@ static hipError_t wrap_hipMemGetInfo(size_t *free_mem, size_t *total_mem) {
 
     if (ret == hipSuccess) {
         ensure_shrreg_init();
-        uint64_t limit = hip_get_device_memory_limit(current_device);
+        int dev = container_device(current_device);
+        uint64_t limit = hip_get_device_memory_limit(dev);
         if (limit > 0) {
             uint64_t usage = 0;
             if (hip_shrreg_lock() == 0) {
-                usage = hip_get_device_memory_usage(current_device);
+                usage = hip_get_device_memory_usage(dev);
                 hip_shrreg_unlock();
             }
             uint64_t left = (usage < limit) ? limit - usage : 0;
@@ -335,7 +367,7 @@ static hipError_t wrap_hipMemGetInfo(size_t *free_mem, size_t *total_mem) {
             if (total_mem != NULL)
                 *total_mem = (size_t)limit;
             LOG_DEBUG("hipMemGetInfo: left=%lu limit=%lu (virtualized, dev=%d)",
-                      left, limit, current_device);
+                      left, limit, dev);
         }
     }
 
@@ -356,7 +388,7 @@ static hipError_t wrap_hipSetDevice(int device) {
 static hipError_t wrap_hipMallocManaged(void **ptr, size_t size,
                                          unsigned int flags) {
     if (!real_hipMallocManaged) return hipErrorNotInitialized;
-    int dev = current_device;
+    int dev = container_device(current_device);
     int reserved = reserve(dev, size, "hipMallocManaged");
     if (reserved < 0)
         return hipErrorOutOfMemory;
@@ -366,7 +398,7 @@ static hipError_t wrap_hipMallocManaged(void **ptr, size_t size,
 static hipError_t wrap_hipMallocAsync(void **ptr, size_t size,
                                        hipStream_t stream) {
     if (!real_hipMallocAsync) return hipErrorNotInitialized;
-    int dev = current_device;
+    int dev = container_device(current_device);
     int reserved = reserve(dev, size, "hipMallocAsync");
     if (reserved < 0)
         return hipErrorOutOfMemory;
@@ -382,7 +414,7 @@ static hipError_t wrap_hipFreeAsync(void *ptr, hipStream_t stream) {
 static hipError_t wrap_hipMallocPitch(void **ptr, size_t *pitch,
                                        size_t width, size_t height) {
     if (!real_hipMallocPitch) return hipErrorNotInitialized;
-    int dev = current_device;
+    int dev = container_device(current_device);
 
     size_t estimated;
     if (__builtin_mul_overflow(width, height, &estimated))
@@ -414,7 +446,7 @@ static hipError_t wrap_hipMallocPitch(void **ptr, size_t *pitch,
 static hipError_t wrap_hipExtMallocWithFlags(void **ptr, size_t size,
                                               unsigned int flags) {
     if (!real_hipExtMallocWithFlags) return hipErrorNotInitialized;
-    int dev = current_device;
+    int dev = container_device(current_device);
     int reserved = reserve(dev, size, "hipExtMallocWithFlags");
     if (reserved < 0)
         return hipErrorOutOfMemory;
@@ -446,7 +478,7 @@ static hipError_t handle_free(void *p, hipStream_t stream) {
 
 static hipError_t wrap_hipMalloc3D(hipPitchedPtr *pitched, hipExtent extent) {
     if (!real_hipMalloc3D) return hipErrorNotInitialized;
-    int dev = current_device;
+    int dev = container_device(current_device);
     size_t estimated = extent_bytes(extent.width, extent.height, extent.depth);
     if (estimated == 0 || pitched == NULL)
         return real_hipMalloc3D(pitched, extent);  /* empty or overflowing: HIP rejects it */
@@ -477,7 +509,7 @@ static hipError_t wrap_hipMalloc3D(hipPitchedPtr *pitched, hipExtent extent) {
 static hipError_t wrap_hipMallocArray(hipArray_t *array, const hipChannelFormatDesc *desc,
                                        size_t width, size_t height, unsigned int flags) {
     if (!real_hipMallocArray) return hipErrorNotInitialized;
-    int dev = current_device;
+    int dev = container_device(current_device);
     size_t estimated = desc ? array_bytes(desc->x, desc->y, desc->z, desc->w, width, height, 1) : 0;
     if (estimated == 0 || array == NULL)
         return real_hipMallocArray(array, desc, width, height, flags);
@@ -491,7 +523,7 @@ static hipError_t wrap_hipMallocArray(hipArray_t *array, const hipChannelFormatD
 static hipError_t wrap_hipMalloc3DArray(hipArray_t *array, const hipChannelFormatDesc *desc,
                                          hipExtent extent, unsigned int flags) {
     if (!real_hipMalloc3DArray) return hipErrorNotInitialized;
-    int dev = current_device;
+    int dev = container_device(current_device);
     size_t estimated = desc ? array_bytes(desc->x, desc->y, desc->z, desc->w,
                                           extent.width, extent.height, extent.depth) : 0;
     if (estimated == 0 || array == NULL)
@@ -520,7 +552,7 @@ static hipError_t destroy_array_free(void *p, hipStream_t stream) {
 
 static hipError_t wrap_hipArrayCreate(hipArray_t *array, const HIP_ARRAY_DESCRIPTOR *desc) {
     if (!real_hipArrayCreate) return hipErrorNotInitialized;
-    int dev = current_device;
+    int dev = container_device(current_device);
     size_t estimated = desc ? driver_array_bytes(desc->Width, desc->Height, 1, desc->Format, desc->NumChannels) : 0;
     if (estimated == 0 || array == NULL)
         return real_hipArrayCreate(array, desc);
@@ -533,7 +565,7 @@ static hipError_t wrap_hipArrayCreate(hipArray_t *array, const HIP_ARRAY_DESCRIP
 
 static hipError_t wrap_hipArray3DCreate(hipArray_t *array, const HIP_ARRAY3D_DESCRIPTOR *desc) {
     if (!real_hipArray3DCreate) return hipErrorNotInitialized;
-    int dev = current_device;
+    int dev = container_device(current_device);
     size_t estimated = desc ? driver_array_bytes(desc->Width, desc->Height, desc->Depth, desc->Format, desc->NumChannels) : 0;
     if (estimated == 0 || array == NULL)
         return real_hipArray3DCreate(array, desc);
@@ -553,7 +585,7 @@ static hipError_t wrap_hipArrayDestroy(hipArray_t array) {
 static hipError_t wrap_hipMemAllocPitch(void **ptr, size_t *pitch, size_t width, size_t height,
                                          unsigned int element_size) {
     if (!real_hipMemAllocPitch) return hipErrorNotInitialized;
-    int dev = current_device;
+    int dev = container_device(current_device);
     size_t estimated;
     if (__builtin_mul_overflow(width, height, &estimated))
         return hipErrorOutOfMemory;
@@ -583,7 +615,7 @@ static hipError_t wrap_hipMemAllocPitch(void **ptr, size_t *pitch, size_t width,
 static hipError_t wrap_hipMallocFromPoolAsync(void **ptr, size_t size, hipMemPool_t pool,
                                                hipStream_t stream) {
     if (!real_hipMallocFromPoolAsync) return hipErrorNotInitialized;
-    int dev = current_device;
+    int dev = container_device(current_device);
     int reserved = reserve(dev, size, "hipMallocFromPoolAsync");
     if (reserved < 0)
         return hipErrorOutOfMemory;
@@ -600,7 +632,7 @@ static hipError_t wrap_hipMallocFromPoolAsync(void **ptr, size_t size, hipMemPoo
 static hipError_t wrap_hipMemCreate(hipMemGenericAllocationHandle_t *handle, size_t size,
                                      const void *prop, unsigned long long flags) {
     if (!real_hipMemCreate) return hipErrorNotInitialized;
-    int dev = current_device;
+    int dev = container_device(current_device);
     int reserved = reserve(dev, size, "hipMemCreate");
     if (reserved < 0)
         return hipErrorOutOfMemory;
@@ -622,7 +654,7 @@ static hipError_t wrap_hipMemRelease(hipMemGenericAllocationHandle_t handle) {
 static void clamp_prop_total(void *props, size_t offset, int device) {
     ensure_shrreg_init();
     size_t *total = (size_t *)((char *)props + offset);
-    *total = clamp_total(*total, hip_get_device_memory_limit(device));
+    *total = clamp_total(*total, hip_get_device_memory_limit(container_device(device)));
 }
 
 static hipError_t wrap_hipDeviceTotalMem(size_t *bytes, int device) {
@@ -630,7 +662,7 @@ static hipError_t wrap_hipDeviceTotalMem(size_t *bytes, int device) {
     hipError_t ret = real_hipDeviceTotalMem(bytes, device);
     if (ret == hipSuccess && bytes != NULL) {
         ensure_shrreg_init();
-        *bytes = clamp_total(*bytes, hip_get_device_memory_limit(device));
+        *bytes = clamp_total(*bytes, hip_get_device_memory_limit(container_device(device)));
     }
     return ret;
 }

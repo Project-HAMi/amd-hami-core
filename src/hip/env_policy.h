@@ -36,4 +36,37 @@ static inline const char *env_resolve(const char *name, const char *process_val,
     return tracked ? pod_val : NULL;
 }
 
+/*
+ * The GPU behind HIP device DEV of a process with HIP_VISIBLE_DEVICES=LIST. The
+ * limits are numbered by GPU of the container, but HIP numbers the devices of a
+ * process in LIST order. Parses like HIP: a repeated index counts once, and the
+ * list ends at the first entry that is not a plain index. Returns DEV itself
+ * when the list does not say.
+ * GPU-<uuid> entries and a ROCR_VISIBLE_DEVICES the process narrowed
+ * itself are not resolved; that needs the UUIDs of the agents.
+ */
+static inline int visible_device(const char *list, int dev, int max_devices) {
+    unsigned long long seen = 0;
+    int left = dev;
+
+    if (max_devices > 64)
+        max_devices = 64;  /* bits of seen */
+    for (const char *p = list; p != NULL && *p >= '0' && *p <= '9'; p++) {
+        int index = 0, digits = 0;
+        const char *first = p;
+        for (; *p >= '0' && *p <= '9' && digits < 3; p++, digits++)
+            index = index * 10 + (*p - '0');
+        if ((*p != ',' && *p != '\0') || (*first == '0' && digits > 1) || index >= max_devices)
+            break;
+        if (!(seen & (1ULL << index))) {
+            seen |= 1ULL << index;
+            if (left-- == 0)
+                return index;
+        }
+        if (*p == '\0')
+            break;
+    }
+    return dev;
+}
+
 #endif /* ENV_POLICY_H */
