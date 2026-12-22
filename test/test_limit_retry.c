@@ -37,7 +37,6 @@ static unsigned long long read_syscr(void) {
     return strtoull(p + 6, NULL, 10);
 }
 
-/* The CI runner may export limits of its own; start from an empty set. */
 static void clear_limits(void) {
     char name[64];
 
@@ -180,7 +179,17 @@ static void test_attacher_no_proc_reread(void) {
     unlink(cache);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    (void)argc;
+    /* An inherited limit stays in /proc/self/environ after unsetenv(), so
+     * start over once without it. */
+    if (getenv("TEST_LIMIT_RETRY_CLEAN") == NULL) {
+        clear_limits();
+        setenv("TEST_LIMIT_RETRY_CLEAN", "1", 1);
+        execv("/proc/self/exe", argv);
+        assert(!"execv failed");
+    }
+
     const char *scenarios[] = {
         "global",
         "device1",
