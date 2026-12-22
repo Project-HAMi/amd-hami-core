@@ -66,10 +66,30 @@ static volatile int g_shrreg_init_state = 0;
 /* Flag to track if cleanup was already called */
 static volatile int g_cleanup_done = 0;
 
-/* /proc environ read buffer, shared by safe_getenv() and the limit presence
- * check below: one file read per path, reused while it fits. */
-static char *proc_env_buf = NULL;
-static size_t proc_env_cap = 0;
+/* Cached contents of /proc/self/environ and /proc/1/environ, read at most
+ * once per process. Both are kernel snapshots from execve() and do not
+ * change after process startup. */
+static struct {
+    const char *path;
+    char *buf;
+    size_t cap;
+    ssize_t len;
+} g_proc_envs[2] = {
+    {"/proc/self/environ", NULL, 0, -1},
+    {"/proc/1/environ", NULL, 0, -1},
+};
+static int g_proc_env_loaded = 0;
+
+static void load_proc_envs_once(void) {
+    if (__atomic_load_n(&g_proc_env_loaded, __ATOMIC_ACQUIRE))
+        return;
+    for (size_t i = 0; i < sizeof(g_proc_envs) / sizeof(g_proc_envs[0]); i++) {
+        g_proc_envs[i].len = read_proc_file(g_proc_envs[i].path,
+                                            &g_proc_envs[i].buf,
+                                            &g_proc_envs[i].cap);
+    }
+    __atomic_store_n(&g_proc_env_loaded, 1, __ATOMIC_RELEASE);
+}
 
 /*
  * Read an environment variable, with /proc/self/environ fallback.
@@ -117,16 +137,14 @@ static const char *safe_getenv(const char *name) {
      * /proc/1/environ always reflects the container runtime's env vars
      * (set by containerd from the pod spec), so it's a reliable fallback.
      */
-    static const char *proc_paths[] = {"/proc/self/environ", "/proc/1/environ", NULL};
-
-    for (const char **pp = proc_paths; *pp; pp++) {
-        ssize_t n = read_proc_file(*pp, &proc_env_buf, &proc_env_cap);
-        if (n <= 0)
+    load_proc_envs_once();
+    for (size_t i = 0; i < sizeof(g_proc_envs) / sizeof(g_proc_envs[0]); i++) {
+        if (g_proc_envs[i].len <= 0)
             continue;
 
-        val = search_proc_environ(proc_env_buf, n, name);
+        val = search_proc_environ(g_proc_envs[i].buf, g_proc_envs[i].len, name);
         if (val != NULL) {
-            LOG_INFO("safe_getenv: found %s via %s", name, *pp);
+            LOG_INFO("safe_getenv: found %s via %s", name, g_proc_envs[i].path);
             return val;
         }
     }
@@ -204,25 +222,26 @@ static int is_limit_env_entry(const char *entry) {
 }
 
 /*
- * True when the environment carries a positive limit read_memory_limits()
- * would apply: walks environ once (avoiding 64 getenv() scans per allocation)
- * and falls back to /proc/self/environ and /proc/1/environ.
+ * Cheap lock-free check of the process's current environ for any positive
+ * memory limit variable read_memory_limits() would apply.
  */
-static int any_memory_limit_env_present(void) {
-    static const char *const proc_paths[] = {"/proc/self/environ", "/proc/1/environ", NULL};
-
-    if (environ != NULL) {
-        for (char **ep = environ; *ep != NULL; ep++) {
-            if (is_limit_env_entry(*ep))
-                return 1;
-        }
+static int environ_has_memory_limit(void) {
+    if (environ == NULL)
+        return 0;
+    for (char **ep = environ; *ep != NULL; ep++) {
+        if ((*ep)[0] == 'H' && is_limit_env_entry(*ep))
+            return 1;
     }
-    for (const char *const *pp = proc_paths; *pp; pp++) {
-        ssize_t n = read_proc_file(*pp, &proc_env_buf, &proc_env_cap);
-        if (n <= 0)
+    return 0;
+}
+
+static int proc_envs_have_memory_limit(void) {
+    for (size_t i = 0; i < sizeof(g_proc_envs) / sizeof(g_proc_envs[0]); i++) {
+        if (g_proc_envs[i].len <= 0)
             continue;
-        for (const char *p = proc_env_buf, *end = proc_env_buf + n; p < end; p += strlen(p) + 1) {
-            if (is_limit_env_entry(p))
+        for (const char *p = g_proc_envs[i].buf, *end = p + g_proc_envs[i].len;
+             p < end; p += strlen(p) + 1) {
+            if (*p == 'H' && is_limit_env_entry(p))
                 return 1;
         }
     }
@@ -486,24 +505,29 @@ int hip_shrreg_init(void) {
 
     /* If shared region was created but limits were all zero (env not available
      * during early LD_AUDIT loading), retry reading limits now that the
-     * environment should be available. */
-    if (g_shrreg != NULL && __atomic_load_n(&g_needs_limit_retry, __ATOMIC_ACQUIRE) &&
-        hip_shrreg_lock() == 0) {
-        /* Single-pass environ scan plus the shared /proc read buffer; runs
-         * only under the lock because every allocating thread can reach here. */
-        if (__atomic_load_n(&g_needs_limit_retry, __ATOMIC_ACQUIRE)) {
-            if (region_has_any_limit(g_shrreg)) {
-                /* Another process already installed limits in the shared region;
-                 * do not clobber them with a partial view from this process. */
-                __atomic_store_n(&g_needs_limit_retry, 0, __ATOMIC_RELEASE);
-            } else if (any_memory_limit_env_present()) {
-                LOG_INFO("hip_shrreg_init: retrying read_memory_limits (limits now in the environment)");
-                read_memory_limits(g_shrreg);
-                if (region_has_any_limit(g_shrreg))
+     * environment should be available. /proc is read at most once per process;
+     * subsequent calls only run a cheap lock-free environ scan unless a limit
+     * appears. */
+    if (g_shrreg != NULL && __atomic_load_n(&g_needs_limit_retry, __ATOMIC_ACQUIRE)) {
+        int need_proc = !__atomic_load_n(&g_proc_env_loaded, __ATOMIC_ACQUIRE);
+        if ((need_proc || environ_has_memory_limit()) && hip_shrreg_lock() == 0) {
+            if (__atomic_load_n(&g_needs_limit_retry, __ATOMIC_ACQUIRE)) {
+                if (region_has_any_limit(g_shrreg)) {
+                    /* Another process already installed limits in the shared region;
+                     * do not clobber them with a partial view from this process. */
                     __atomic_store_n(&g_needs_limit_retry, 0, __ATOMIC_RELEASE);
+                } else {
+                    load_proc_envs_once();
+                    if (environ_has_memory_limit() || proc_envs_have_memory_limit()) {
+                        LOG_INFO("hip_shrreg_init: retrying read_memory_limits (limits now in the environment)");
+                        read_memory_limits(g_shrreg);
+                        if (region_has_any_limit(g_shrreg))
+                            __atomic_store_n(&g_needs_limit_retry, 0, __ATOMIC_RELEASE);
+                    }
+                }
             }
+            hip_shrreg_unlock();
         }
-        hip_shrreg_unlock();
     }
 
     return (g_shrreg != NULL) ? 0 : -1;
