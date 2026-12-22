@@ -70,6 +70,37 @@ static volatile int g_shrreg_init_state = 0;
 /* Flag to track if cleanup was already called */
 static volatile int g_cleanup_done = 0;
 
+/* /proc/self/environ and /proc/1/environ, read at most once per process: they
+ * hold the environment from execve(), and setenv() does not show up there. */
+static struct {
+    const char *path;
+    char *buf;
+    size_t cap;
+    ssize_t len;
+} g_proc_envs[2] = {
+    {"/proc/self/environ", NULL, 0, -1},
+    {"/proc/1/environ", NULL, 0, -1},
+};
+static int g_proc_env_loaded = 0;
+
+static void load_proc_envs_once(void) {
+    int failed = 0;
+    if (__atomic_load_n(&g_proc_env_loaded, __ATOMIC_ACQUIRE))
+        return;
+    for (size_t i = 0; i < sizeof(g_proc_envs) / sizeof(g_proc_envs[0]); i++) {
+        if (g_proc_envs[i].len >= 0)
+            continue;
+        g_proc_envs[i].len = read_proc_file(g_proc_envs[i].path,
+                                            &g_proc_envs[i].buf,
+                                            &g_proc_envs[i].cap);
+        /* A non-root process may never read PID 1's environ: do not retry that. */
+        if (g_proc_envs[i].len < 0 && errno != EACCES && errno != EPERM && errno != ENOENT)
+            failed = 1;
+    }
+    if (!failed)
+        __atomic_store_n(&g_proc_env_loaded, 1, __ATOMIC_RELEASE);
+}
+
 /*
  * Read an environment variable, with /proc/self/environ fallback.
  *
@@ -116,18 +147,14 @@ static const char *safe_getenv(const char *name) {
      * /proc/1/environ always reflects the container runtime's env vars
      * (set by containerd from the pod spec), so it's a reliable fallback.
      */
-    static char *proc_env_buf = NULL;
-    static size_t proc_env_cap = 0;
-    static const char *proc_paths[] = {"/proc/self/environ", "/proc/1/environ", NULL};
-
-    for (const char **pp = proc_paths; *pp; pp++) {
-        ssize_t n = read_proc_file(*pp, &proc_env_buf, &proc_env_cap);
-        if (n <= 0)
+    load_proc_envs_once();
+    for (size_t i = 0; i < sizeof(g_proc_envs) / sizeof(g_proc_envs[0]); i++) {
+        if (g_proc_envs[i].len <= 0)
             continue;
 
-        val = search_proc_environ(proc_env_buf, n, name);
+        val = search_proc_environ(g_proc_envs[i].buf, g_proc_envs[i].len, name);
         if (val != NULL) {
-            LOG_INFO("safe_getenv: found %s via %s", name, *pp);
+            LOG_INFO("safe_getenv: found %s via %s", name, g_proc_envs[i].path);
             return val;
         }
     }
@@ -168,6 +195,26 @@ static void read_memory_limits(hip_shared_region_t *region) {
             region->limit[i] = global_limit;
         }
     }
+}
+
+static int region_has_any_limit(const hip_shared_region_t *region) {
+    for (int i = 0; i < HIP_MAX_DEVICES; i++) {
+        if (region->limit[i] > 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* True when the live environ sets a positive memory limit. No lock, no /proc. */
+static int environ_has_memory_limit(void) {
+    const size_t n = sizeof(HIP_DEVICE_MEMORY_LIMIT_ENV) - 1;
+    for (char **ep = environ; ep != NULL && *ep != NULL; ep++) {
+        const char *val;
+        if (**ep == 'H' && strncmp(*ep, HIP_DEVICE_MEMORY_LIMIT_ENV, n) == 0 &&
+            (val = strchr(*ep, '=')) != NULL && parse_memory_size(val + 1) > 0)
+            return 1;
+    }
+    return 0;
 }
 
 /*
@@ -287,6 +334,8 @@ static void clear_proc_slot_locked(hip_shared_region_t *region, int slot) {
  * (env vars not yet available during early LD_AUDIT init).
  * We retry on next call to hip_shrreg_init() to pick up the limits. */
 static int g_needs_limit_retry = 0;
+/* Set once a retry has applied the limits found in /proc. */
+static int g_proc_limits_tried = 0;
 
 /*
  * Open the shared region file so that every user in the container can.
@@ -479,19 +528,18 @@ int hip_shrreg_init(void) {
 
     /* If shared region was created but limits were all zero (env not available
      * during early LD_AUDIT loading), retry reading limits now that the
-     * environment should be available. */
+     * environment should be available. This runs on every allocation of an
+     * unlimited pod, so after the first pass it only scans environ. */
     if (g_shrreg != NULL && __atomic_load_n(&g_needs_limit_retry, __ATOMIC_ACQUIRE) &&
+        (!__atomic_load_n(&g_proc_limits_tried, __ATOMIC_ACQUIRE) || environ_has_memory_limit()) &&
         hip_shrreg_lock() == 0) {
-        /* safe_getenv reads /proc into one static buffer, and every
-         * allocating thread gets here, so it runs only under the lock. */
-        if (g_needs_limit_retry) {
-            const char *env_val = safe_getenv("HIP_DEVICE_MEMORY_LIMIT_0");
-            if (env_val != NULL) {
-                LOG_INFO("hip_shrreg_init: retrying read_memory_limits (env now available: %s)", env_val);
-                read_memory_limits(g_shrreg);
-                __atomic_store_n(&g_needs_limit_retry, 0, __ATOMIC_RELEASE);
-            }
-        }
+        /* Another process may have set the limits already: keep them. */
+        if (!region_has_any_limit(g_shrreg))
+            read_memory_limits(g_shrreg);
+        if (region_has_any_limit(g_shrreg))
+            __atomic_store_n(&g_needs_limit_retry, 0, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&g_proc_env_loaded, __ATOMIC_ACQUIRE))
+            __atomic_store_n(&g_proc_limits_tried, 1, __ATOMIC_RELEASE);
         hip_shrreg_unlock();
     }
 
