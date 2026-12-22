@@ -84,14 +84,21 @@ static struct {
 static int g_proc_env_loaded = 0;
 
 static void load_proc_envs_once(void) {
+    int failed = 0;
     if (__atomic_load_n(&g_proc_env_loaded, __ATOMIC_ACQUIRE))
         return;
     for (size_t i = 0; i < sizeof(g_proc_envs) / sizeof(g_proc_envs[0]); i++) {
+        if (g_proc_envs[i].len >= 0)
+            continue;
         g_proc_envs[i].len = read_proc_file(g_proc_envs[i].path,
                                             &g_proc_envs[i].buf,
                                             &g_proc_envs[i].cap);
+        /* A non-root process may never read PID 1's environ: do not retry that. */
+        if (g_proc_envs[i].len < 0 && errno != EACCES && errno != EPERM && errno != ENOENT)
+            failed = 1;
     }
-    __atomic_store_n(&g_proc_env_loaded, 1, __ATOMIC_RELEASE);
+    if (!failed)
+        __atomic_store_n(&g_proc_env_loaded, 1, __ATOMIC_RELEASE);
 }
 
 /*
@@ -327,6 +334,8 @@ static void clear_proc_slot_locked(hip_shared_region_t *region, int slot) {
  * (env vars not yet available during early LD_AUDIT init).
  * We retry on next call to hip_shrreg_init() to pick up the limits. */
 static int g_needs_limit_retry = 0;
+/* Set once a retry has applied the limits found in /proc. */
+static int g_proc_limits_tried = 0;
 
 /*
  * Open the shared region file so that every user in the container can.
@@ -522,13 +531,15 @@ int hip_shrreg_init(void) {
      * environment should be available. This runs on every allocation of an
      * unlimited pod, so after the first pass it only scans environ. */
     if (g_shrreg != NULL && __atomic_load_n(&g_needs_limit_retry, __ATOMIC_ACQUIRE) &&
-        (!__atomic_load_n(&g_proc_env_loaded, __ATOMIC_ACQUIRE) || environ_has_memory_limit()) &&
+        (!__atomic_load_n(&g_proc_limits_tried, __ATOMIC_ACQUIRE) || environ_has_memory_limit()) &&
         hip_shrreg_lock() == 0) {
         /* Another process may have set the limits already: keep them. */
         if (!region_has_any_limit(g_shrreg))
             read_memory_limits(g_shrreg);
         if (region_has_any_limit(g_shrreg))
             __atomic_store_n(&g_needs_limit_retry, 0, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&g_proc_env_loaded, __ATOMIC_ACQUIRE))
+            __atomic_store_n(&g_proc_limits_tried, 1, __ATOMIC_RELEASE);
         hip_shrreg_unlock();
     }
 

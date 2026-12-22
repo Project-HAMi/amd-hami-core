@@ -179,8 +179,49 @@ static void test_attacher_no_proc_reread(void) {
     unlink(cache);
 }
 
+/*
+ * A process whose limit is only in /proc/self/environ must apply it when it
+ * attaches to an unlimited region, also when the cache path came from /proc.
+ */
+static void test_attacher_proc_only(char **argv) {
+    char cache[] = "HIP_DEVICE_MEMORY_SHARED_CACHE=/tmp/test_limit_retry_proc_XXXXXX";
+    char *path = strchr(cache, '=') + 1;
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    close(fd);
+    unlink(path);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        setenv("HIP_DEVICE_MEMORY_SHARED_CACHE", path, 1);
+        assert(hip_shrreg_init() == 0);
+        _exit(hip_get_device_memory_limit(1) == 0 ? 0 : 1);
+    }
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        char *envp[] = {cache, "HIP_DEVICE_MEMORY_LIMIT_1=2g", "TEST_LIMIT_RETRY_PROC_ONLY=1", NULL};
+        execve("/proc/self/exe", argv, envp);
+        _exit(1);
+    }
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    unlink(path);
+}
+
 int main(int argc, char **argv) {
     (void)argc;
+    if (getenv("TEST_LIMIT_RETRY_PROC_ONLY") != NULL) {
+        unsetenv("HIP_DEVICE_MEMORY_SHARED_CACHE");
+        clear_limits();
+        assert(hip_shrreg_init() == 0);
+        return hip_get_device_memory_limit(1) == 2ULL << 30 ? 0 : 1;
+    }
     /* An inherited limit stays in /proc/self/environ after unsetenv(), so
      * start over once without it. */
     if (getenv("TEST_LIMIT_RETRY_CLEAN") == NULL) {
@@ -207,6 +248,7 @@ int main(int argc, char **argv) {
         assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     }
     test_attacher_no_proc_reread();
+    test_attacher_proc_only(argv);
 
     printf("  PASS: limit_retry (global, non-zero device, and once-per-process /proc scan)\n");
     return 0;
