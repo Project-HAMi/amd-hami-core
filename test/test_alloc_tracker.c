@@ -315,6 +315,29 @@ static void test_interleaved_alloc_free(void) {
     printf("  PASS: interleaved_alloc_free (%d ops)\n", total_ops);
 }
 
+static void test_aligned_pointers(void) {
+    /* HIP returns page aligned pointers, and 2 MiB aligned ones for large sizes */
+    const int n = 4000;
+    for (size_t align = 0x1000; align <= 0x200000; align *= 512) {
+        size_t steps = 0;
+        alloc_tracker_init(&tracker);
+        for (int i = 0; i < n; i++)
+            assert(alloc_tracker_insert(&tracker, (void *)(0x7f0000000000 + i * align), 1, 0) == 0);
+        for (size_t i = 0; i < ALLOC_TRACKER_CAPACITY; i++) {
+            if (tracker.entries[i].ptr != NULL)
+                steps += (i - alloc_hash(tracker.entries[i].ptr)) & (ALLOC_TRACKER_CAPACITY - 1);
+        }
+        assert(steps < (size_t)n);  /* less than one extra probe per pointer */
+
+        /* Freed slots are empty again, so they do not slow down later searches */
+        for (int i = 0; i < n; i++)
+            assert(alloc_tracker_remove(&tracker, (void *)(0x7f0000000000 + i * align), NULL) == 1);
+        for (size_t i = 0; i < ALLOC_TRACKER_CAPACITY; i++)
+            assert(tracker.entries[i].ptr == NULL);
+    }
+    printf("  PASS: aligned_pointers\n");
+}
+
 int main(void) {
     printf("Running alloc_tracker tests...\n");
     test_init();
@@ -329,6 +352,7 @@ int main(void) {
     test_tombstone_reinsert();
     test_capacity_limit();
     test_interleaved_alloc_free();
+    test_aligned_pointers();
     printf("All alloc_tracker tests passed!\n");
     return 0;
 }
