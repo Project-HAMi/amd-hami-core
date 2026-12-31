@@ -1,7 +1,8 @@
 /*
  * Shared region recovery tests: a slot left by an earlier process with our
- * pid, a forked child, slots of zombies, a signal during the wait for the lock, and a lock whose
- * owner died. The last takes one lock timeout (SEM_LOCK_TIMEOUT_SEC).
+ * pid, a forked child, slots of zombies, a reused pid, a signal during the
+ * wait for the lock, and a lock whose owner died. The last takes one lock
+ * timeout (SEM_LOCK_TIMEOUT_SEC).
  *
  * Build and run:
  *   gcc -O2 -pthread -o test_shrreg test_shrreg.c \
@@ -126,6 +127,30 @@ int main(void) {
         assert(waitpid(pid, NULL, 0) == pid);
     }
 
+    /* The region outlived its container, and the pid of a killed worker now
+     * belongs to another process: the worker's memory is free. */
+    pid_t worker = _Fork();
+    assert(worker >= 0);
+    if (worker == 0)
+        _exit(hip_shrreg_init() != 0 || hip_reserve_device_memory(0, 512ULL << 20) != 0);
+    int status = -1;
+    assert(waitpid(worker, &status, 0) == worker && status == 0);
+    usleep(50000);  /* start times count in 10 ms ticks */
+    pid_t other = _Fork();
+    assert(other >= 0);
+    if (other == 0) {
+        pause();
+        _exit(0);
+    }
+    assert(hip_shrreg_lock() == 0);
+    assert(r->procs[1].pid == worker && r->procs[1].used[0].total == 512ULL << 20);
+    r->procs[1].pid = other;
+    assert(hip_get_device_memory_usage(0) == 0);
+    memset(&r->procs[1], 0, sizeof(r->procs[1]));
+    hip_shrreg_unlock();
+    kill(other, SIGKILL);
+    assert(waitpid(other, NULL, 0) == other);
+
     /* A signal must not end the wait for the lock. */
     struct sigaction sa = {.sa_handler = on_signal, .sa_flags = SA_RESTART};
     assert(sigaction(SIGUSR1, &sa, NULL) == 0);
@@ -154,6 +179,6 @@ int main(void) {
 
     munmap(r, sizeof(*r));
     unlink(cache);
-    printf("  PASS: shrreg (stale slot reset, forked child separate, zombie not counted, signal ignored, dead owner recovered once)\n");
+    printf("  PASS: shrreg (stale slot reset, forked child separate, zombie not counted, reused pid not counted, signal ignored, dead owner recovered once)\n");
     return 0;
 }

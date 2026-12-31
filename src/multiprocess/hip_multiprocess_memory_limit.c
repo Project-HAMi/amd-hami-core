@@ -221,16 +221,17 @@ static int environ_has_memory_limit(void) {
  * Check if a process is still alive by reading /proc/<pid>/stat.
  * Returns 1 if alive, 0 if dead. A zombie is dead: its GPU memory is already
  * free, and it stays until the parent reaps it, which may be never.
+ * Stores the start time of the process in *start_time when that is not NULL.
  */
-static int is_process_alive(pid_t pid) {
+static int is_process_alive(pid_t pid, uint32_t *start_time) {
     char buf[512];
-    char *p;
+    char *p, state;
     ssize_t n;
     int fd;
 
     if (pid <= 0)
         return 0;
-    if (pid == getpid())
+    if (pid == getpid() && start_time == NULL)
         return 1;
 
     snprintf(buf, sizeof(buf), "/proc/%d/stat", pid);
@@ -245,17 +246,34 @@ static int is_process_alive(pid_t pid) {
 
     /* "pid (comm) state ...", and comm itself may contain ')' */
     p = strrchr(buf, ')');
-    if (p == NULL || p[1] == '\0' || (p[2] != 'Z' && p[2] != 'X'))
+    if (p == NULL || p[1] == '\0')
         return 1;
-    /* If only the main thread exited, the state is Z too, but num_threads,
-     * 17 fields after the state, still counts the others. */
     p += 2;
-    for (int i = 0; i < 17 && p != NULL; i++) {
+    state = *p;
+    for (int i = 0; i < 17 && p != NULL; i++) {  /* on to num_threads */
         p = strchr(p, ' ');
         if (p != NULL)
             p++;
     }
-    return p != NULL && atoi(p) > 1;
+    if (p != NULL && start_time != NULL)
+        sscanf(p, "%*d %*d %u", start_time);
+    /* If only the main thread exited, the state is Z too, but num_threads
+     * still counts the others. */
+    return (state != 'Z' && state != 'X') || (p != NULL && atoi(p) > 1);
+}
+
+/*
+ * Check if the process that registered slot is still alive. Its pid alone does
+ * not tell: when the region outlives the container (/tmp on an emptyDir), a
+ * process or thread of the restarted container can have the same one.
+ */
+static int is_slot_alive(const hip_shrreg_proc_slot_t *slot) {
+    uint32_t start_time = 0;
+
+    if (slot->pid == getpid())
+        return 1;
+    return is_process_alive(slot->pid, &start_time) &&
+           (slot->start_time == 0 || start_time == 0 || slot->start_time == start_time);
 }
 
 /*
@@ -273,6 +291,7 @@ static int find_or_create_proc_slot(hip_shared_region_t *region) {
              * earlier process that had the same pid (a restarted container
              * reusing a persisted region); its usage is not ours. */
             memset(region->procs[i].used, 0, sizeof(region->procs[i].used));
+            is_process_alive(mypid, &region->procs[i].start_time);
             return i;
         }
         if (free_slot < 0 && region->procs[i].pid == 0) {
@@ -284,7 +303,7 @@ static int find_or_create_proc_slot(hip_shared_region_t *region) {
         /* Try to reclaim dead process slots */
         for (int i = 0; i < HIP_MAX_PROCS; i++) {
             if (region->procs[i].pid != 0 &&
-                !is_process_alive(region->procs[i].pid)) {
+                !is_slot_alive(&region->procs[i])) {
                 LOG_INFO("Reclaiming dead process slot %d (pid %d)",
                          i, region->procs[i].pid);
                 memset(&region->procs[i], 0, sizeof(hip_shrreg_proc_slot_t));
@@ -305,6 +324,7 @@ static int find_or_create_proc_slot(hip_shared_region_t *region) {
     region->procs[free_slot].pid = mypid;
     region->procs[free_slot].hostpid = mypid; /* pid in this pid namespace */
     region->procs[free_slot].status = 1;  /* Running */
+    is_process_alive(mypid, &region->procs[free_slot].start_time);
     region->proc_num++;
 
     LOG_INFO("Registered process %d in slot %d (total: %d)",
@@ -583,7 +603,7 @@ int hip_shrreg_lock(void) {
         /* Only the waiter that clears owner_pid posts: two waiters that both
          * saw the dead owner would otherwise raise the semaphore to 2 and
          * let two holders in for the rest of the region's life. */
-        if (owner > 0 && !is_process_alive((pid_t)owner) &&
+        if (owner > 0 && !is_process_alive((pid_t)owner, NULL) &&
             __sync_bool_compare_and_swap(&g_shrreg->owner_pid, owner, 0)) {
             LOG_WARN("Lock owner pid %zu is dead, recovering semaphore",
                      owner);
@@ -624,7 +644,7 @@ uint64_t hip_get_device_memory_usage(int dev) {
 
     for (int i = 0; i < HIP_MAX_PROCS; i++) {
         if (g_shrreg->procs[i].pid > 0 &&
-            is_process_alive(g_shrreg->procs[i].pid)) {
+            is_slot_alive(&g_shrreg->procs[i])) {
             total += g_shrreg->procs[i].used[dev].total;
         }
     }
@@ -651,7 +671,7 @@ int hip_oom_check(int dev, uint64_t addon) {
         if (oom_killer != NULL && strcmp(oom_killer, "true") == 0) {
             for (int i = 0; i < HIP_MAX_PROCS; i++) {
                 if (g_shrreg->procs[i].pid > 0 &&
-                    !is_process_alive(g_shrreg->procs[i].pid)) {
+                    !is_slot_alive(&g_shrreg->procs[i])) {
                     LOG_INFO("OOM: reclaiming dead slot %d (pid %d)",
                              i, g_shrreg->procs[i].pid);
                     clear_proc_slot_locked(g_shrreg, i);
