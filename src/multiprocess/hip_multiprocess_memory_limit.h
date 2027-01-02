@@ -48,6 +48,7 @@ typedef struct {
     hip_device_memory_t used[HIP_MAX_DEVICES];
     uint64_t monitorused[HIP_MAX_DEVICES];
     int32_t status;  /* 0=inactive, 1=running */
+    uint32_t start_time;  /* of pid, in clock ticks since boot; 0=unknown */
 } hip_shrreg_proc_slot_t;
 
 /* Shared memory region layout */
