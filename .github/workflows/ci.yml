@@ -43,7 +43,7 @@ jobs:
       - name: Run threaded tests under ThreadSanitizer
         run: |
           set -eu
-          for t in test_reserve test_init test_retry; do
+          for t in test_reserve test_init test_retry test_wrappers; do
             gcc -O1 -g -fsanitize=thread -pthread -o /tmp/${t}_tsan test/$t.c src/multiprocess/hip_multiprocess_memory_limit.c
             /tmp/${t}_tsan
           done

@@ -7,6 +7,14 @@
  *       ../src/multiprocess/hip_multiprocess_memory_limit.c && ./test_wrappers
  */
 
+#define _GNU_SOURCE
+#include <dlfcn.h>
+
+/* The lookup of hipGetDevice finds the stub below. */
+static void *stub_dlmopen(Lmid_t ns, const char *path, int flags);
+static void *stub_dlsym(void *handle, const char *name);
+#define dlmopen stub_dlmopen
+#define dlsym stub_dlsym
 #include "../src/hip/libamvgpu_audit.c"
 
 #include <assert.h>
@@ -21,6 +29,28 @@ static hipError_t stub_mem_get_info(size_t *free_mem, size_t *total_mem) {
     if (total_mem != NULL)
         *total_mem = 16384 * MB;
     return hipSuccess;
+}
+
+/* Stands for a GPU selected with any HIP call, hipCtxSetCurrent included. */
+static __thread int hip_device = 0;
+/* What HIP answers when asked for the device. */
+static hipError_t hip_error = hipSuccess;
+
+static hipError_t stub_get_device(int *device) {
+    if (hip_error == hipSuccess)
+        *device = hip_device;
+    return hip_error;
+}
+
+static void *stub_dlmopen(Lmid_t ns, const char *path, int flags) {
+    (void)ns;
+    (void)flags;
+    return (void *)path;
+}
+
+static void *stub_dlsym(void *handle, const char *name) {
+    (void)handle;
+    return strcmp(name, "hipGetDevice") == 0 ? (void *)stub_get_device : NULL;
 }
 
 static void test_mem_get_info(void) {
@@ -64,6 +94,63 @@ static void test_zero_size(void) {
     assert(wrap_hipMemGetInfo(&free_mem, NULL) == hipSuccess && free_mem == 1024 * MB);
 }
 
+/* Allocations count on the device HIP has selected. */
+static void test_current_device(void) {
+    void *ptr = NULL;
+    size_t free_mem = 0, total_mem = 0;
+
+    hip_device = 1;
+    assert(wrap_hipMalloc(&ptr, 1500 * MB) == hipSuccess);
+    assert(wrap_hipMemGetInfo(&free_mem, &total_mem) == hipSuccess);
+    assert(free_mem == 548 * MB && total_mem == 2048 * MB);
+
+    hip_device = 0;
+    assert(wrap_hipMemGetInfo(&free_mem, &total_mem) == hipSuccess);
+    assert(free_mem == 1024 * MB && total_mem == 1024 * MB);
+    assert(wrap_hipFree(ptr) == hipSuccess);
+}
+
+/* Without a known device there is no limit to hold an allocation to, so it is refused with the error of HIP. */
+static void test_unknown_device(void) {
+    void *ptr = NULL;
+    size_t pitch = 0, free_mem = 0;
+    hip_error = 100; /* hipErrorNoDevice */
+    assert(wrap_hipMalloc(&ptr, MB) == hip_error && ptr == NULL);
+    assert(wrap_hipMallocPitch(&ptr, &pitch, 256, 4) == hip_error && ptr == NULL);
+    assert(wrap_hipMemGetInfo(&free_mem, NULL) == hip_error);
+    hip_error = hipSuccess;
+
+    const char *path = hip_path;
+    hipGetDevice = NULL;
+    hip_path = NULL;
+    assert(wrap_hipMalloc(&ptr, MB) == hipErrorNotInitialized && ptr == NULL);
+    hip_path = path;
+    assert(wrap_hipMemGetInfo(&free_mem, NULL) == hipSuccess && free_mem == 1024 * MB);
+}
+
+static pthread_barrier_t start;
+
+static void *query_device(void *arg) {
+    hip_device = (int)(intptr_t)arg;
+    pthread_barrier_wait(&start);
+    assert(current_device() == hip_device);
+    return NULL;
+}
+
+/* The first calls of several threads look up hipGetDevice at the same time. */
+static void test_concurrent_lookup(void) {
+    pthread_t threads[8];
+    pthread_barrier_init(&start, NULL, 8);
+    for (int round = 0; round < 100; round++) {
+        hipGetDevice = NULL;
+        for (int i = 0; i < 8; i++)
+            assert(pthread_create(&threads[i], NULL, query_device, (void *)(intptr_t)i) == 0);
+        for (int i = 0; i < 8; i++)
+            pthread_join(threads[i], NULL);
+    }
+    pthread_barrier_destroy(&start);
+}
+
 /* A worker that sees only GPU 1 is held to the limit of GPU 1. */
 static void test_visible_devices(const char *name, const char *value) {
     int status = 0;
@@ -88,7 +175,7 @@ static hipError_t stub_total_mem(size_t *bytes, int device) {
 static void test_oversubscribed(void) {
     size_t free_mem = 0, total_mem = 0, device_total = 0;
     void *ptr = NULL;
-    current_device = 2;
+    hip_device = 2;
     assert(wrap_hipMemGetInfo(&free_mem, &total_mem) == hipSuccess && free_mem == 16384 * MB);
     setenv("HIP_OVERSUBSCRIBE", "true", 1);
     assert(wrap_hipMemGetInfo(&free_mem, &total_mem) == hipSuccess);
@@ -99,7 +186,7 @@ static void test_oversubscribed(void) {
     assert(wrap_hipFree(ptr) == hipSuccess);
     unsetenv("HIP_OVERSUBSCRIBE");
     assert(wrap_hipDeviceTotalMem(&device_total, 2) == hipSuccess && device_total == 16384 * MB);
-    current_device = 0;
+    hip_device = 0;
 }
 
 int main(void) {
@@ -126,12 +213,16 @@ int main(void) {
     real_hipMalloc = stub_malloc;
     real_hipMallocPitch = stub_malloc_pitch;
     real_hipFree = stub_free;
+    hip_path = "libamdhip64.so";
 
     test_visible_devices("HIP_VISIBLE_DEVICES", "1");
     test_visible_devices("ROCR_VISIBLE_DEVICES", "GPU-b");
     test_mem_get_info();
     test_zero_size();
     test_oversubscribed();
+    test_current_device();
+    test_unknown_device();
+    test_concurrent_lookup();
 
     unlink(cache);
     printf("  PASS: wrappers\n");
