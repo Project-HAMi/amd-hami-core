@@ -6,6 +6,7 @@
 #define ENV_POLICY_H
 
 #include <string.h>
+#include <strings.h>
 
 /*
  * HSA_CU_MASK is the pod's CU slice. ROCr reads it once at init and already
@@ -41,9 +42,8 @@ static inline const char *env_resolve(const char *name, const char *process_val,
  * limits are numbered by GPU of the container, but HIP numbers the devices of a
  * process in LIST order. Parses like HIP: a repeated index counts once, and the
  * list ends at the first entry that is not a plain index. Returns DEV itself
- * when the list does not say.
- * GPU-<uuid> entries and a ROCR_VISIBLE_DEVICES the process narrowed
- * itself are not resolved; that needs the UUIDs of the agents.
+ * when the list does not say. GPU-<uuid> entries are not resolved; that needs
+ * the UUIDs of the agents.
  */
 static inline int visible_device(const char *list, int dev, int max_devices) {
     unsigned long long seen = 0;
@@ -67,6 +67,34 @@ static inline int visible_device(const char *list, int dev, int max_devices) {
             break;
     }
     return dev;
+}
+
+/*
+ * The GPU of the container behind agent AGENT of a process that narrowed
+ * ROCR_VISIBLE_DEVICES to LIST: the place of its GPU-<uuid> in POD_LIST, the
+ * list of the pod, which is in the order of the limits. Returns AGENT itself
+ * when the lists do not say: a plain index counts in KFD order, not in theirs.
+ */
+static inline int visible_agent(const char *list, const char *pod_list, int agent) {
+    if (list == NULL || pod_list == NULL || agent < 0)
+        return agent;
+    for (int i = 0; i < agent; i++) {
+        list = strchr(list, ',');
+        if (list == NULL)
+            return agent;
+        list++;
+    }
+    size_t len = strcspn(list, ",");
+    if (strncasecmp(list, "GPU-", 4) != 0)
+        return agent;
+    for (int gpu = 0; pod_list != NULL; gpu++) {
+        if (strcspn(pod_list, ",") == len && strncasecmp(pod_list, list, len) == 0)
+            return gpu;
+        pod_list = strchr(pod_list, ',');
+        if (pod_list != NULL)
+            pod_list++;
+    }
+    return agent;
 }
 
 #endif /* ENV_POLICY_H */

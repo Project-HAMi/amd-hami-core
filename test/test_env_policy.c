@@ -38,6 +38,18 @@ int main(void) {
     assert(visible_device("-1", 0, 64) == 0 && visible_device("01", 0, 64) == 0);
     assert(visible_device("64", 0, 64) == 0 && visible_device("1000", 0, 64) == 0);
     assert(visible_device("1", -1, 64) == -1 && visible_device("1,", 1, 64) == 1);
+
+    /* A process that kept some GPUs of the pod is held to the limits of those. */
+    assert(visible_agent("GPU-b", "GPU-a,GPU-b", 0) == 1);
+    assert(visible_agent("GPU-c,GPU-a", "GPU-a,GPU-b,GPU-c", 0) == 2);
+    assert(visible_agent("GPU-c,GPU-a", "GPU-a,GPU-b,GPU-c", 1) == 0);
+    assert(visible_agent("gpu-B", "GPU-a,GPU-b", 0) == 1);
+    /* The list of the pod itself keeps every number. */
+    assert(visible_agent("GPU-b,GPU-a", "GPU-b,GPU-a", 0) == 0 && visible_agent("GPU-b,GPU-a", "GPU-b,GPU-a", 1) == 1);
+    /* Nothing to look up, or not a GPU of the pod: keep the number. */
+    assert(visible_agent(NULL, "GPU-a", 1) == 1 && visible_agent("GPU-b", NULL, 0) == 0);
+    assert(visible_agent("1", "GPU-a,GPU-b", 0) == 0 && visible_agent("GPU-b", "GPU-a,GPU-b", 1) == 1);
+    assert(visible_agent("GPU-bb", "GPU-a,GPU-b", 0) == 0 && visible_agent("GPU-b", "GPU-a,GPU-b", -1) == -1);
     printf("  PASS: env_policy\n");
     return 0;
 }
