@@ -53,11 +53,11 @@ static inline void alloc_tracker_init(alloc_tracker_t *t) {
     t->count = 0;
 }
 
-/* Hash a pointer to a table index. */
+/* Hash a pointer to a table index. Only the high bits of the product depend on
+ * every address bit; the low ones are equal for all 2 MiB aligned pointers. */
 static inline size_t alloc_hash(const void *ptr) {
-    uintptr_t h = (uintptr_t)ptr >> 4;
-    h *= 0x9E3779B97F4A7C15ULL;
-    return h & (ALLOC_TRACKER_CAPACITY - 1);
+    uint64_t h = (uint64_t)(uintptr_t)ptr * 0x9E3779B97F4A7C15ULL;
+    return (h >> 32) & (ALLOC_TRACKER_CAPACITY - 1);
 }
 
 /*
@@ -132,6 +132,11 @@ static inline size_t alloc_tracker_remove(alloc_tracker_t *t,
             t->entries[i].ptr = ALLOC_TOMBSTONE;
             t->entries[i].size = 0;
             t->count--;
+            /* No chain continues past an empty slot, so tombstones before one can go. */
+            if (t->entries[(i + 1) & (ALLOC_TRACKER_CAPACITY - 1)].ptr == NULL) {
+                for (; t->entries[i].ptr == ALLOC_TOMBSTONE; i = (i - 1) & (ALLOC_TRACKER_CAPACITY - 1))
+                    t->entries[i].ptr = NULL;
+            }
             return size;
         }
         if (t->entries[i].ptr == NULL) {
