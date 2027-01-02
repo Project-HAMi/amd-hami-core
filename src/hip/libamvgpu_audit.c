@@ -366,8 +366,9 @@ static hipError_t wrap_hipMemGetInfo(size_t *free_mem, size_t *total_mem) {
             }
             uint64_t left = (usage < limit) ? limit - usage : 0;
             /* Never report more than the GPU really has free: other pods,
-             * and memory this library does not account, use it too. */
-            if (free_mem != NULL && left < *free_mem)
+             * and memory this library does not account, use it too. An
+             * oversubscribed GPU spills to host RAM, so there only the limit counts. */
+            if (free_mem != NULL && (left < *free_mem || oversubscribe_on(wrap_getenv("HIP_OVERSUBSCRIBE"))))
                 *free_mem = (size_t)left;
             if (total_mem != NULL)
                 *total_mem = (size_t)limit;
@@ -656,19 +657,25 @@ static hipError_t wrap_hipMemRelease(hipMemGenericAllocationHandle_t handle) {
 #define PROP_TOTAL_OFFSET_R0600 288
 #define PROP_TOTAL_OFFSET_LEGACY 256
 
-static void clamp_prop_total(void *props, size_t offset, int device) {
+/* The total to report for device. The limit of an oversubscribed GPU may exceed its real total. */
+static size_t reported_total(size_t real_total, int device) {
     ensure_shrreg_init();
+    uint64_t limit = hip_get_device_memory_limit(container_device(device));
+    if (limit > 0 && oversubscribe_on(wrap_getenv("HIP_OVERSUBSCRIBE")))
+        return (size_t)limit;
+    return clamp_total(real_total, limit);
+}
+
+static void clamp_prop_total(void *props, size_t offset, int device) {
     size_t *total = (size_t *)((char *)props + offset);
-    *total = clamp_total(*total, hip_get_device_memory_limit(container_device(device)));
+    *total = reported_total(*total, device);
 }
 
 static hipError_t wrap_hipDeviceTotalMem(size_t *bytes, int device) {
     if (!real_hipDeviceTotalMem) return hipErrorNotInitialized;
     hipError_t ret = real_hipDeviceTotalMem(bytes, device);
-    if (ret == hipSuccess && bytes != NULL) {
-        ensure_shrreg_init();
-        *bytes = clamp_total(*bytes, hip_get_device_memory_limit(container_device(device)));
-    }
+    if (ret == hipSuccess && bytes != NULL)
+        *bytes = reported_total(*bytes, device);
     return ret;
 }
 
