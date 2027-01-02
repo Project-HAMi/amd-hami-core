@@ -78,6 +78,30 @@ static void test_visible_devices(void) {
     assert(status == 0);
 }
 
+static hipError_t stub_total_mem(size_t *bytes, int device) {
+    (void)device;
+    *bytes = 16384 * MB;
+    return hipSuccess;
+}
+
+/* On an oversubscribed GPU the limit counts, also above the 16 GiB the card has. */
+static void test_oversubscribed(void) {
+    size_t free_mem = 0, total_mem = 0, device_total = 0;
+    void *ptr = NULL;
+    current_device = 2;
+    assert(wrap_hipMemGetInfo(&free_mem, &total_mem) == hipSuccess && free_mem == 16384 * MB);
+    setenv("HIP_OVERSUBSCRIBE", "true", 1);
+    assert(wrap_hipMemGetInfo(&free_mem, &total_mem) == hipSuccess);
+    assert(free_mem == 24576 * MB && total_mem == 24576 * MB);
+    assert(wrap_hipDeviceTotalMem(&device_total, 2) == hipSuccess && device_total == total_mem);
+    assert(wrap_hipMalloc(&ptr, 20480 * MB) == hipSuccess);
+    assert(wrap_hipMemGetInfo(&free_mem, NULL) == hipSuccess && free_mem == 4096 * MB);
+    assert(wrap_hipFree(ptr) == hipSuccess);
+    unsetenv("HIP_OVERSUBSCRIBE");
+    assert(wrap_hipDeviceTotalMem(&device_total, 2) == hipSuccess && device_total == 16384 * MB);
+    current_device = 0;
+}
+
 int main(void) {
     char cache[] = "/tmp/test_wrappers_XXXXXX";
     int fd = mkstemp(cache);
@@ -85,12 +109,14 @@ int main(void) {
     close(fd);
     unlink(cache);
     setenv("HIP_DEVICE_MEMORY_SHARED_CACHE", cache, 1);
+    setenv("HIP_DEVICE_MEMORY_LIMIT_2", "24576m", 1);
     setenv("HIP_DEVICE_MEMORY_LIMIT_0", "1024m", 1);
     setenv("HIP_DEVICE_MEMORY_LIMIT_1", "2048m", 1);
     unsetenv("HIP_VISIBLE_DEVICES");
     unsetenv("CUDA_VISIBLE_DEVICES");
     real_getenv = getenv;
     real_hipMemGetInfo = stub_mem_get_info;
+    real_hipDeviceTotalMem = stub_total_mem;
     real_hipMalloc = stub_malloc;
     real_hipMallocPitch = stub_malloc_pitch;
     real_hipFree = stub_free;
@@ -98,6 +124,7 @@ int main(void) {
     test_visible_devices();
     test_mem_get_info();
     test_zero_size();
+    test_oversubscribed();
 
     unlink(cache);
     printf("  PASS: wrappers\n");
