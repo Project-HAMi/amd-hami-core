@@ -238,15 +238,17 @@ static hipError_t finish_alloc(hipError_t ret, int reserved, void **ptr,
 }
 
 static char *wrap_getenv(const char *name);
+static const char *pod_getenv(const char *name);
 
 /*
  * The index of HIP device dev in the limits and the shared region. A worker
- * started with HIP_VISIBLE_DEVICES=1 sees that GPU as device 0. HIP reads the
- * list once, falling back to CUDA_VISIBLE_DEVICES when it is empty, so a later
- * setenv() must not change the answer here either.
+ * started with HIP_VISIBLE_DEVICES=1, or with ROCR_VISIBLE_DEVICES set to the
+ * UUID of that GPU, sees it as device 0. HIP reads the lists once, falling back
+ * to CUDA_VISIBLE_DEVICES when its own is empty, so a later setenv() must not
+ * change the answer here either.
  */
 static int container_device(int dev) {
-    static char visible[256];  /* 64 indexes need 182 characters */
+    static int gpus[HIP_MAX_DEVICES];
     static int ready = 0;
 
     if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) {
@@ -259,14 +261,17 @@ static int container_device(int dev) {
         const char *val = wrap_getenv("HIP_VISIBLE_DEVICES");
         if (val == NULL || *val == '\0')
             val = wrap_getenv("CUDA_VISIBLE_DEVICES");
+        const char *agents = wrap_getenv("ROCR_VISIBLE_DEVICES");
+        const char *pod_agents = pod_getenv("ROCR_VISIBLE_DEVICES");
         tracker_lock();
         if (!ready) {
-            snprintf(visible, sizeof(visible), "%s", val ? val : "");
+            for (int i = 0; i < HIP_MAX_DEVICES; i++)
+                gpus[i] = visible_agent(agents, pod_agents, visible_device(val, i, HIP_MAX_DEVICES));
             __atomic_store_n(&ready, 1, __ATOMIC_RELEASE);
         }
         tracker_unlock();
     }
-    return visible_device(visible, dev, HIP_MAX_DEVICES);
+    return dev >= 0 && dev < HIP_MAX_DEVICES ? gpus[dev] : dev;
 }
 
 /* Reserve size on the current device, logging a rejection. */
@@ -810,6 +815,14 @@ static void restore_container_env(void) {
         LOG_INFO("restore_container_env: restored %d env vars (pid %d)", restored, getpid());
 }
 
+/* NAME from the pod spec, or NULL when it is not set there or not readable. */
+static const char *pod_getenv(const char *name) {
+    load_proc1_environ();
+    return proc1_environ_state == 1
+        ? audit_search_proc_environ(proc1_environ_buf, proc1_environ_len, name)
+        : NULL;
+}
+
 /*
  * getenv() interceptor for the DEFAULT namespace (installed via
  * la_symbind64, like the HIP function wrappers). Tries the real getenv
@@ -835,10 +848,7 @@ static char *wrap_getenv(const char *name) {
     if (!tracked || (val && !env_is_pinned(name)))
         return val;
 
-    load_proc1_environ();
-    const char *pod_val = proc1_environ_state == 1
-        ? audit_search_proc_environ(proc1_environ_buf, proc1_environ_len, name)
-        : NULL;
+    const char *pod_val = pod_getenv(name);
     /* Cast away const: callers never write through a getenv() result. */
     return (char *)env_resolve(name, val, pod_val, tracked);
 }

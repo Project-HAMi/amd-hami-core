@@ -65,13 +65,13 @@ static void test_zero_size(void) {
 }
 
 /* A worker that sees only GPU 1 is held to the limit of GPU 1. */
-static void test_visible_devices(void) {
+static void test_visible_devices(const char *name, const char *value) {
     int status = 0;
     pid_t pid = fork();
     assert(pid >= 0);
     if (pid == 0) {
         size_t total_mem = 0;
-        setenv("HIP_VISIBLE_DEVICES", "1", 1);
+        setenv(name, value, 1);
         _exit(wrap_hipMemGetInfo(NULL, &total_mem) != hipSuccess || total_mem != 2048 * MB);
     }
     assert(waitpid(pid, &status, 0) == pid);
@@ -89,13 +89,20 @@ int main(void) {
     setenv("HIP_DEVICE_MEMORY_LIMIT_1", "2048m", 1);
     unsetenv("HIP_VISIBLE_DEVICES");
     unsetenv("CUDA_VISIBLE_DEVICES");
+    unsetenv("ROCR_VISIBLE_DEVICES");
+    /* The environment of the pod, as if read from /proc/1/environ. */
+    static char pod_env[] = "ROCR_VISIBLE_DEVICES=GPU-a,GPU-b";
+    proc1_environ_buf = pod_env;
+    proc1_environ_len = sizeof(pod_env);
+    proc1_environ_state = 1;
     real_getenv = getenv;
     real_hipMemGetInfo = stub_mem_get_info;
     real_hipMalloc = stub_malloc;
     real_hipMallocPitch = stub_malloc_pitch;
     real_hipFree = stub_free;
 
-    test_visible_devices();
+    test_visible_devices("HIP_VISIBLE_DEVICES", "1");
+    test_visible_devices("ROCR_VISIBLE_DEVICES", "GPU-b");
     test_mem_get_info();
     test_zero_size();
 
